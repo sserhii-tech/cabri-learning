@@ -230,7 +230,7 @@ Built with **PlatformIO** (`framework = arduino`, `board = dfrobot_firebeetle2_e
 | **Synology NAS down / unreachable** | Same graceful fallback to `OFFLINE` mode with small status footer (`BRIDGE OFFLINE`). |
 | **GitHub sync conflict with iPhone PWA** | Pull-before-push merge strategy guarantees `completed_days` and `quiz_history` from both devices are preserved; if GitHub fails transiently, changes stay queued locally and retry on next sync. |
 | **Gemini malformed quiz JSON / timeout** | `gemini_service.py` validates `<quiz_json>`, retries once with stricter schema instruction, and falls back to an informative rendered error card (never freezes ESP32). |
-| **PTT held too briefly (<0.4 s) or too long (>30 s)** | `<0.4 s` ignored with subtle toast (`Hold PTT to speak`); `>30 s` auto-stops recording and submits cleanly with chime. |
+| **PTT held too briefly (<2.0 s) or too long (>30 s)** | `<2.0 s` discarded locally (zero network/Gemini traffic) with brief toast (`Hold PTT >= 2s to Speak`) and server-side `<2.0 s` WAV rejection (`400`); `>30 s` auto-stops recording and submits cleanly with chime. |
 | **Low battery during Wi-Fi sync** | Below 15%, displays warning banner; below 5%, skips Wi-Fi sync, renders `PLEASE CHARGE` Desk Idle screen, powers down HAT & Amp, and enters deep sleep. |
 
 ---

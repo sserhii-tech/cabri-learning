@@ -262,3 +262,28 @@ def test_rotary_encoder_cursor_highlights_home_settings_and_quiz_options(tmp_pat
     q2 = client.get(f"/api/v1/screen/quiz_q?quiz_id={qz['quiz_id']}&page=0&cursor=2", headers=headers)
     assert q0.status_code == 200 and q2.status_code == 200
     assert q0.content != q2.content
+
+
+def _make_wav(duration_s: float, sample_rate: int = 16000) -> bytes:
+    import struct
+    pcm_len = int(duration_s * sample_rate) * 2
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", 36 + pcm_len, b"WAVE",
+        b"fmt ", 16, 1, 1, sample_rate, sample_rate * 2, 2, 16,
+        b"data", pcm_len,
+    )
+    return header + (b"\x00\x00" * (pcm_len // 2))
+
+
+def test_ptt_rejects_clips_shorter_than_two_seconds(tmp_path: Path):
+    client, headers = _make_client(tmp_path)
+    short_resp = client.post("/api/v1/voice/ptt?mode=coach", content=_make_wav(1.2), headers=headers)
+    assert short_resp.status_code == 400
+    assert "2.0s" in short_resp.json()["detail"]
+
+    ok_resp = client.post("/api/v1/voice/ptt?mode=coach", content=_make_wav(2.1), headers=headers)
+    assert ok_resp.status_code == 200
+
+    emu = client.get("/emulator")
+    assert "MIN_PTT_HOLD_MS = 2000" in emu.text

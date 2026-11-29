@@ -932,15 +932,17 @@ document.getElementById("createProfileBtn").addEventListener("click", async () =
 });
 
 // Real browser mic -> 16kHz mono WAV PTT upload
-let mediaRec = null, chunks = [], pttKeyed = false;
+let mediaRec = null, chunks = [], pttKeyed = false, pttStartMs = 0;
+const MIN_PTT_HOLD_MS = 2000;
 async function startPtt() {
   stopPcmAudio();
   if (state.busy) { log("Wait for current action to finish before keying PTT."); return; }
   if (state.offline) { log("Wi-Fi required for live PTT coach."); return; }
   pttKeyed = true;
+  pttStartMs = performance.now();
   playChime("ptt_on");
   pttBtn.classList.add("recording");
-  log("PTT keyed — listening...");
+  log("PTT keyed — hold at least 2.0s while speaking...");
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     if (!pttKeyed) {
@@ -960,6 +962,21 @@ async function stopPtt() {
   if (!pttBtn.classList.contains("recording")) return;
   pttBtn.classList.remove("recording");
   playChime("ptt_off");
+  const heldMs = performance.now() - pttStartMs;
+  if (heldMs < MIN_PTT_HOLD_MS) {
+    if (mediaRec && mediaRec.state !== "inactive") {
+      const rec = mediaRec;
+      mediaRec = null;
+      try { rec.stop(); } catch {}
+      rec.stream.getTracks().forEach(t => t.stop());
+    }
+    const sec = (heldMs / 1000).toFixed(1);
+    log(`PTT ignored (${sec}s < 2.0s minimum — hold longer to speak).`);
+    const snap = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    drawEinkLoadingBanner("Hold PTT >= 2s to Speak");
+    setTimeout(() => { if (!state.busy) ctx.putImageData(snap, 0, 0); }, 1100);
+    return;
+  }
   state.busy = true;
   bezelEl.classList.add("busy");
   pttBtn.classList.add("thinking");

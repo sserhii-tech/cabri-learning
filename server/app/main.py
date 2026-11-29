@@ -1,5 +1,6 @@
 import hmac
 import io
+import struct
 import uuid
 from pathlib import Path
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
@@ -241,6 +242,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         merged, synced = await _github_for(prof).push_progress(updated)
         return {"ok": True, "synced_github": synced, "weak_spots_count": len(merged.weak_spots_to_drill)}
 
+    def _wav_duration_seconds(data: bytes) -> float | None:
+        if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+            return None
+        byte_rate = struct.unpack_from("<I", data, 28)[0]
+        data_size = struct.unpack_from("<I", data, 40)[0]
+        if byte_rate == 0:
+            return None
+        return min(data_size, len(data) - 44) / byte_rate
+
     @app.post("/api/v1/voice/ptt", dependencies=[Depends(require_token)])
     async def voice_ptt(
         request: Request,
@@ -248,6 +258,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         prof: ProfileConfig = Depends(resolve_profile),
     ):
         wav_bytes = await request.body()
+        duration_s = _wav_duration_seconds(wav_bytes)
+        if duration_s is not None and duration_s < 2.0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"PTT audio too short ({duration_s:.1f}s < 2.0s minimum)",
+            )
         progress, instructions = await _get_context(prof)
         reply_text, pages = await gemini.answer_voice_ptt(wav_bytes, mode, progress, instructions)
         pcm = await gemini.synthesize_pcm16(reply_text)
