@@ -61,6 +61,7 @@
     <span id="activeProfileBadge" class="pill-badge">Profile: —</span>
     <button id="openSettingsBtn" class="btn-primary">⚙ Settings &amp; Profiles</button>
     <button id="einkSettingsBtn">E-Ink Settings</button>
+    <button id="checklistsBtn">Checklists</button>
     <label><input id="offlineToggle" type="checkbox" /> Offline Mode</label>
     <label><input id="simFlash" type="checkbox" checked /> Sim E-Ink Flash</label>
     <button id="syncOfflineBtn">Sync Offline Pack</button>
@@ -192,6 +193,8 @@ const state = {
   page: 0,
   totalPages: 1,
   cursor: 0,
+  checklistIds: ["preflight", "engine_start", "runup_clutch", "hover_taxi", "takeoff", "landing", "shutdown", "emergency"],
+  checklistIdx: 0,
   quizId: "",
   quizMeta: null,
   quizCorrectCount: 0,
@@ -458,6 +461,7 @@ async function fetchScreen(screenId, extra = {}) {
     bridge_url: baseUrlInput.value.trim(),
     sound: state.soundEnabled ? "true" : "false",
     cursor: String(state.cursor),
+    list_id: state.checklistIds[state.checklistIdx] || "preflight",
     ...extra,
   });
   const resp = await fetch(apiUrl(`/api/v1/screen/${screenId}?${params}`), { headers: authHeaders() });
@@ -710,17 +714,28 @@ async function handleSoftkey(idx) {
     if (idx === 0) { state.orientation = "landscape"; await fetchScreen("cabri_limits"); }
     if (idx === 1) { state.orientation = "portrait"; await fetchScreen("cabri_flows"); }
     if (idx === 2) { state.orientation = "landscape"; await fetchScreen("ehle_atis"); }
-    if (idx === 3) { state.orientation = "portrait"; await fetchScreen("home"); }
+    if (idx === 3) { state.orientation = "portrait"; await fetchScreen("checklist"); }
   } else if (state.screen === "cabri_limits") {
     if (idx === 0) { state.orientation = "landscape"; await fetchScreen("ehle_circuit"); }
     if (idx === 1) { state.orientation = "portrait"; await fetchScreen("cabri_flows"); }
     if (idx === 2) { state.orientation = "portrait"; await fetchScreen("weak_spots"); }
-    if (idx === 3) { state.orientation = "portrait"; await fetchScreen("home"); }
+    if (idx === 3) { state.orientation = "portrait"; await fetchScreen("checklist"); }
   } else if (state.screen === "cabri_flows") {
     if (idx === 0) { state.orientation = "landscape"; await fetchScreen("ehle_circuit"); }
     if (idx === 1) { state.orientation = "landscape"; await fetchScreen("cabri_limits"); }
     if (idx === 2) { state.orientation = "portrait"; await fetchScreen("weak_spots"); }
-    if (idx === 3) { state.orientation = "portrait"; await fetchScreen("home"); }
+    if (idx === 3) { state.orientation = "portrait"; await fetchScreen("checklist"); }
+  } else if (state.screen === "checklist") {
+    const n = state.checklistIds.length;
+    if (idx === 0) { state.checklistIdx = (state.checklistIdx - 1 + n) % n; state.cursor = 0; await fetchScreen("checklist"); }
+    if (idx === 1) { state.checklistIdx = (state.checklistIdx + 1) % n; state.cursor = 0; await fetchScreen("checklist"); }
+    if (idx === 2) {
+      const lid = state.checklistIds[state.checklistIdx];
+      await fetch(apiUrl(`/api/v1/checklists/${encodeURIComponent(lid)}/reset`), { method: "POST", headers: authHeaders() });
+      state.cursor = 0;
+      await fetchScreen("checklist");
+    }
+    if (idx === 3) { state.orientation = "landscape"; await fetchScreen("ehle_circuit"); }
   } else if (state.screen === "weak_spots") {
     if (idx === 0) await startQuiz(10);
     if (idx === 1) { state.orientation = "landscape"; await fetchScreen("ehle_circuit"); }
@@ -771,12 +786,14 @@ homeBtn.addEventListener("dblclick", () => {
 document.getElementById("openSettingsBtn").addEventListener("click", openSettingsModal);
 document.getElementById("closeSettingsBtn").addEventListener("click", closeSettingsModal);
 document.getElementById("einkSettingsBtn").addEventListener("click", () => { state.orientation = "portrait"; fetchScreen("settings"); });
+document.getElementById("checklistsBtn").addEventListener("click", () => { state.orientation = "portrait"; fetchScreen("checklist"); });
 document.getElementById("flipBtn").addEventListener("click", () => { state.orientation = state.orientation === "portrait" ? "landscape" : "portrait"; fetchScreen(state.screen); });
 document.getElementById("idleBtn").addEventListener("click", () => { state.orientation = "landscape"; fetchScreen("idle"); });
 document.getElementById("syncOfflineBtn").addEventListener("click", () => withBusy("Syncing Offline Pack...", syncOfflinePack));
 document.getElementById("offlineToggle").addEventListener("change", (e) => { state.offline = e.target.checked; log(`Mode: ${state.offline ? "OFFLINE" : "ONLINE"}`); fetchScreen(state.screen); });
 function encoderMenuSize(screenId) {
   if (screenId === "home") return 5;
+  if (screenId === "checklist") return Math.max(1, state.totalPages);
   if (screenId === "lesson" || screenId === "ptt") return 0;
   if (screenId === "idle") return 0;
   return 4;
@@ -819,6 +836,18 @@ document.getElementById("encPush").addEventListener("click", () => {
     } else if (state.screen === "home" && state.cursor === 4) {
       state.orientation = "portrait";
       await fetchScreen("settings");
+    } else if (state.screen === "checklist") {
+      const lid = state.checklistIds[state.checklistIdx];
+      const resp = await fetch(apiUrl(`/api/v1/checklists/${encodeURIComponent(lid)}/toggle?item=${state.cursor}`), {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      if (resp.ok) {
+        const res = await resp.json();
+        state.cursor = res.next_cursor;
+        if (res.all_done) playChime("complete");
+        await fetchScreen("checklist");
+      }
     } else if (state.screen === "lesson") {
       if (state.page + 1 < state.totalPages) {
         state.page++;

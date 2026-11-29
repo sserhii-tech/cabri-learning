@@ -4,6 +4,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from PIL import Image
+from app.checklists import serialize_checklists_catalog
 from app.models import (
     EhleWeather,
     LessonData,
@@ -79,6 +80,12 @@ class OfflinePacker:
                     "portrait",
                 )
             )
+        entries.append(
+            self._write_asset(
+                "checklists.json",
+                json.dumps({"checklists": serialize_checklists_catalog()}).encode("utf-8"),
+            )
+        )
         entries.append(
             self._write_asset(
                 "lesson_meta.json",

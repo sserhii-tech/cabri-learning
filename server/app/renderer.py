@@ -2,6 +2,7 @@ import math
 import textwrap
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
+from app.checklists import ChecklistDefinition
 from app.epd_pack import encode_frame
 from app.models import EhleWeather, LessonData, Orientation, PixelFormat, ProfileConfig, ProgressLog, QuizData
 
@@ -367,7 +368,7 @@ class EinkRenderer:
         rwy_label = f"RWY {weather.active_rwy} {weather.circuit_dir}" if weather else "OFFLINE MAP"
         y = self._draw_header(draw, w, "EHLE HELICOPTER CIRCUIT (SOUTH)", rwy_label)
         cw, cy_max = self._draw_softkeys(
-            draw, w, h, orientation, ["Limits", "Flows", "ATIS", "Home"], active_idx=cursor
+            draw, w, h, orientation, ["Limits", "Flows", "ATIS", "Checklists"], active_idx=cursor
         )
 
         # Runway 05/23 oriented SW -> NE across upper-middle of diagram
@@ -426,7 +427,7 @@ class EinkRenderer:
         img, draw, w, h = self._canvas(orientation)
         y = self._draw_header(draw, w, "GUIMBAL CABRI G2 — KEY LIMITS", "OFFLINE")
         cw, cy_max = self._draw_softkeys(
-            draw, w, h, orientation, ["EHLE Map", "Flows", "WeakSpots", "Home"], active_idx=cursor
+            draw, w, h, orientation, ["EHLE Map", "Flows", "WeakSpots", "Checklists"], active_idx=cursor
         )
 
         rows = [
@@ -458,7 +459,7 @@ class EinkRenderer:
         img, draw, w, h = self._canvas(orientation)
         y = self._draw_header(draw, w, "CABRI G2 — CRITICAL FLOWS", "OFFLINE")
         cw, cy_max = self._draw_softkeys(
-            draw, w, h, orientation, ["EHLE Map", "Limits", "WeakSpots", "Home"], active_idx=cursor
+            draw, w, h, orientation, ["EHLE Map", "Limits", "WeakSpots", "Checklists"], active_idx=cursor
         )
         flows = (
             "## HOVER ENGINE FAILURE\n"
@@ -573,5 +574,70 @@ class EinkRenderer:
             py += row_h + 8
 
         draw.text((18, cy_max - 22), "S3: Sync Flight-Bag Pack | S4: Wi-Fi Setup | HOME: Back", fill=0, font=self.f_xs)
+        return img
+
+    def render_checklist(
+        self,
+        checklist: ChecklistDefinition,
+        checked_indices: set[int],
+        cursor: int = 0,
+        orientation: Orientation = "portrait",
+    ) -> Image.Image:
+        """Render an interactive Cabri G2 cockpit checklist navigable via EC11 knob."""
+        img, draw, w, h = self._canvas(orientation)
+        total = len(checklist.items)
+        done = len(checked_indices)
+        all_done = total > 0 and done >= total
+        y = self._draw_header(draw, w, checklist.title[:26], f"{done}/{total}")
+        cw, cy_max = self._draw_softkeys(draw, w, h, orientation, ["Prev List", "Next List", "Reset", "EHLE Map"])
+
+        cur_y = y + 8
+        if all_done:
+            draw.rounded_rectangle([14, cur_y, cw - 14, cur_y + 38], radius=6, fill=0)
+            draw.text((28, cur_y + 9), "CHECKLIST COMPLETE  (S2: NEXT LIST | S3: RESET)", fill=255, font=self.f_b_sm)
+            cur_y += 46
+
+        footer_y = cy_max - 24
+        row_h = 54 if orientation == "portrait" else 44
+        max_visible = max(1, (footer_y - cur_y) // (row_h + 6))
+        clamped_cursor = max(0, min(cursor, max(0, total - 1)))
+        start_idx = max(0, min(clamped_cursor - max_visible // 2, max(0, total - max_visible)))
+        end_idx = min(total, start_idx + max_visible)
+
+        for idx in range(start_idx, end_idx):
+            item = checklist.items[idx]
+            is_sel = idx == clamped_cursor
+            is_chk = idx in checked_indices
+            bg = 0 if is_sel else 255
+            fg = 255 if is_sel else 0
+            draw.rounded_rectangle([14, cur_y, cw - 14, cur_y + row_h], radius=6, fill=bg, outline=0, width=(3 if is_sel else 1))
+
+            # Checkbox
+            bx0, by0 = 24, cur_y + (row_h - 22) // 2
+            bx1, by1 = bx0 + 22, by0 + 22
+            draw.rectangle([bx0, by0, bx1, by1], fill=(fg if is_chk else bg), outline=fg, width=2)
+            if is_chk:
+                # Crisp checkmark inside filled box
+                draw.line([(bx0 + 4, by0 + 11), (bx0 + 9, by1 - 5), (bx1 - 4, by0 + 5)], fill=bg, width=3)
+
+            if orientation == "portrait":
+                draw.text((56, cur_y + 6), item.challenge[:34], fill=fg, font=self.f_b_sm)
+                draw.text((56, cur_y + 28), f"-> {item.response[:34]}", fill=fg, font=self.f_sm)
+            else:
+                draw.text((56, cur_y + 12), item.challenge[:30], fill=fg, font=self.f_b_sm)
+                resp_txt = item.response[:24]
+                bbox = draw.textbbox((0, 0), resp_txt, font=self.f_mono)
+                rw = bbox[2] - bbox[0]
+                draw.text((cw - rw - 24, cur_y + 12), resp_txt, fill=fg, font=self.f_mono)
+
+            cur_y += row_h + 6
+
+        scroll_hint = f"[{start_idx + 1}-{end_idx}/{total}] " if total > max_visible else ""
+        draw.text(
+            (16, footer_y),
+            f"{scroll_hint}Knob: Select | Push: Tick | SIM/TRAINING REF - VERIFY POH",
+            fill=0,
+            font=self.f_xs,
+        )
         return img
 

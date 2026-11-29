@@ -5,6 +5,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response
+from app.checklists import CABRI_CHECKLISTS, ChecklistStore, get_checklist
 from app.config import Settings, get_settings
 from app.ehle_weather import EhleWeatherService
 from app.gemini_service import GeminiCoachService
@@ -87,6 +88,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def _packer_for(prof: ProfileConfig) -> OfflinePacker:
         return OfflinePacker(profile_store.profile_dir(prof.id) / "offline_bundle", renderer)
+
+    def _checklists_for(prof: ProfileConfig) -> ChecklistStore:
+        return ChecklistStore(profile_store.profile_dir(prof.id))
 
     async def _get_context(prof: ProfileConfig) -> tuple[ProgressLog, str]:
         default_prog, instructions = await upstream.get_instructions_and_default()
@@ -272,6 +276,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 state["audio_clips"][audio_id] = await gemini.synthesize_pcm16(wx.atis_script)
         return {**wx.model_dump(), "audio_id": audio_id}
 
+    @app.get("/api/v1/checklists", dependencies=[Depends(require_token)])
+    async def list_checklists(prof: ProfileConfig = Depends(resolve_profile)):
+        return {"checklists": _checklists_for(prof).list_with_state()}
+
+    @app.post("/api/v1/checklists/{list_id}/toggle", dependencies=[Depends(require_token)])
+    async def toggle_checklist_item(
+        list_id: str,
+        item: int = Query(ge=0),
+        prof: ProfileConfig = Depends(resolve_profile),
+    ):
+        try:
+            return _checklists_for(prof).toggle_item(list_id, item)
+        except (KeyError, IndexError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/checklists/{list_id}/reset", dependencies=[Depends(require_token)])
+    async def reset_checklist(list_id: str, prof: ProfileConfig = Depends(resolve_profile)):
+        try:
+            return _checklists_for(prof).reset_list(list_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.get("/api/v1/audio/{audio_id}", dependencies=[Depends(require_token)])
     async def get_audio(audio_id: str):
         pcm = state["audio_clips"].get(audio_id)
@@ -293,6 +319,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         bridge_url: str = "",
         sound: bool = True,
         cursor: int | None = None,
+        list_id: str = "preflight",
     ):
         progress, instructions = await _get_context(prof)
         wx = await weather_svc.get_weather()
@@ -379,6 +406,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return renderer.render_cabri_flows(orientation, cursor=cursor), orientation, "1bit", 1, ""
         if screen_id == "weak_spots":
             return renderer.render_weak_spots(progress, orientation, cursor=cursor), orientation, "1bit", 1, ""
+        if screen_id == "checklist":
+            try:
+                cl = get_checklist(list_id or CABRI_CHECKLISTS[0].id)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            checked = set(_checklists_for(prof).get_checked(cl.id))
+            return (
+                renderer.render_checklist(cl, checked, cursor=(cursor or 0), orientation=orientation),
+                orientation,
+                "1bit",
+                len(cl.items),
+                "",
+            )
         if screen_id == "idle":
             return renderer.render_idle_dashboard(progress, wx, battery), "landscape", "4gray", 1, ""
         raise HTTPException(status_code=404, detail=f"Unknown screen_id: {screen_id}")
@@ -397,6 +437,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         bridge_url: str = "",
         sound: bool = True,
         cursor: int | None = None,
+        list_id: str = "preflight",
         prof: ProfileConfig = Depends(resolve_profile),
     ):
         img, actual_orient, fmt, total_pages, audio_id = await _render_screen_image(
@@ -413,6 +454,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             bridge_url=bridge_url,
             sound=sound,
             cursor=cursor,
+            list_id=list_id,
         )
         return _frame_response(img, actual_orient, fmt, total_pages=total_pages, audio_id=audio_id)
 
