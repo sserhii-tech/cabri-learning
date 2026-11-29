@@ -1,0 +1,112 @@
+import pytest
+from PIL import Image
+from app.models import ProgressLog, LessonData, QuizData, QuizQuestion
+from app.ehle_weather import parse_ehle_metar
+from app.epd_pack import (
+    FRAME_BYTES_1BIT,
+    FRAME_BYTES_4GRAY,
+    PANEL_HEIGHT,
+    PANEL_WIDTH,
+    pack_1bit,
+    unpack_1bit,
+    pack_4gray,
+    unpack_4gray,
+    to_panel_image,
+)
+from app.renderer import EinkRenderer
+
+
+def test_pack_unpack_1bit_exact_size_and_pixels():
+    img = Image.new("L", (800, 480), 255)
+    img.putpixel((0, 0), 0)
+    img.putpixel((7, 0), 0)
+    img.putpixel((799, 479), 0)
+    packed = pack_1bit(img)
+    assert len(packed) == FRAME_BYTES_1BIT == 48000
+    # MSB first, 1=white, 0=black: pixels 0 and 7 are black -> 0b01111110 = 0x7E
+    assert packed[0] == 0x7E
+    restored = unpack_1bit(packed)
+    assert restored.getpixel((0, 0)) == 0
+    assert restored.getpixel((1, 0)) == 255
+    assert restored.getpixel((7, 0)) == 0
+    assert restored.getpixel((799, 479)) == 0
+
+
+def test_pack_unpack_4gray_exact_size_and_levels():
+    img = Image.new("L", (800, 480), 255)
+    img.putpixel((0, 0), 0)
+    img.putpixel((1, 0), 85)
+    img.putpixel((2, 0), 170)
+    img.putpixel((3, 0), 255)
+    packed = pack_4gray(img)
+    assert len(packed) == FRAME_BYTES_4GRAY == 96000
+    # 00 01 10 11 MSB first = 0x1B
+    assert packed[0] == 0x1B
+    restored = unpack_4gray(packed)
+    assert [restored.getpixel((x, 0)) for x in range(4)] == [0, 85, 170, 255]
+
+
+def test_pack_unpack_validation_errors():
+    bad_img = Image.new("L", (100, 100), 255)
+    with pytest.raises(ValueError):
+        pack_1bit(bad_img)
+    with pytest.raises(ValueError):
+        pack_4gray(bad_img)
+    with pytest.raises(ValueError):
+        unpack_1bit(b"\x00" * 10)
+    with pytest.raises(ValueError):
+        unpack_4gray(b"\x00" * 10)
+
+
+def test_portrait_image_rotates_to_800x480_panel():
+    portrait = Image.new("L", (480, 800), 255)
+    # Top-left of portrait (0, 0) rotated 90 deg CCW maps to bottom-left (0, 479) of 800x480 panel
+    portrait.putpixel((0, 0), 0)
+    panel = to_panel_image(portrait, "portrait")
+    assert panel.size == (PANEL_WIDTH, PANEL_HEIGHT) == (800, 480)
+    assert panel.getpixel((0, 479)) == 0
+    assert panel.getpixel((0, 0)) == 255
+
+
+def test_renderer_produces_valid_frames_for_all_screens():
+    renderer = EinkRenderer()
+    progress = ProgressLog(completed_days=[1, 2, 3, 4, 5], next_day=6, weak_spots_to_drill=["Power-Off VNE 110 KIAS"])
+    weather = parse_ehle_metar("EHLE 291325Z 24012KT 9999 FEW025 14/07 Q1018")
+    high_wind = parse_ehle_metar("EHLE 291325Z 24028G36KT 9999 FEW025 14/07 Q1018")
+    lesson = LessonData(day=6, title="Day 6: Approaches", markdown="## Study\n- Spot fixed.", pages=["## Study\n- Spot fixed."])
+    quiz = QuizData(
+        topic="Day 6 Quiz",
+        questions=[
+            QuizQuestion(
+                id=1,
+                stem="Power-off VNE?",
+                options={"A": "80", "B": "110", "C": "130", "D": "50"},
+                correct="B",
+                explanation="110 KIAS power-off VNE.",
+                concept="Power-Off VNE",
+            )
+        ],
+    )
+
+    screens = [
+        (renderer.render_home(progress, weather, "portrait", True, 88), "portrait", "1bit"),
+        (renderer.render_home(progress, weather, "landscape", False, 52), "landscape", "1bit"),
+        (renderer.render_lesson_page(lesson, 0, "portrait"), "portrait", "1bit"),
+        (renderer.render_quiz_question(quiz, 0, "portrait", selected_opt="B"), "portrait", "1bit"),
+        (renderer.render_quiz_question(quiz, 0, "landscape"), "landscape", "1bit"),
+        (renderer.render_quiz_explanation(quiz, 0, "B", "portrait"), "portrait", "1bit"),
+        (renderer.render_quiz_explanation(quiz, 0, "A", "landscape"), "landscape", "1bit"),
+        (renderer.render_ptt_reply("EHLE RT Drill", "Good callsign.", 0, 1, "portrait"), "portrait", "1bit"),
+        (renderer.render_ehle_atis(weather, "landscape"), "landscape", "1bit"),
+        (renderer.render_ehle_atis(high_wind, "portrait"), "portrait", "1bit"),
+        (renderer.render_ehle_circuit_diagram(weather, "landscape"), "landscape", "4gray"),
+        (renderer.render_ehle_circuit_diagram(None, "landscape"), "landscape", "4gray"),
+        (renderer.render_cabri_limits("landscape"), "landscape", "1bit"),
+        (renderer.render_cabri_flows("portrait"), "portrait", "1bit"),
+        (renderer.render_weak_spots(progress, "portrait"), "portrait", "1bit"),
+        (renderer.render_idle_dashboard(progress, weather, 88), "landscape", "4gray"),
+    ]
+    for img, orient, fmt in screens:
+        raw = renderer.encode(img, orient, fmt)
+        expected_len = FRAME_BYTES_1BIT if fmt == "1bit" else FRAME_BYTES_4GRAY
+        assert len(raw) == expected_len
