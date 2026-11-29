@@ -37,9 +37,19 @@ def merge_progress(local: ProgressLog, remote: ProgressLog) -> ProgressLog:
 
 
 class GithubSyncService:
-    def __init__(self, repo: str, token: str, cache_dir: Path, client: httpx.AsyncClient | None = None):
+    def __init__(
+        self,
+        repo: str,
+        token: str,
+        cache_dir: Path,
+        client: httpx.AsyncClient | None = None,
+        github_path: str = "progress_log.json",
+        sync_enabled: bool = True,
+    ):
         self.repo = repo
         self.token = token
+        self.github_path = github_path.lstrip("/") or "progress_log.json"
+        self.sync_enabled = sync_enabled and bool(repo)
         self.local_file = cache_dir / "progress_log.json"
         self._client = client
 
@@ -58,8 +68,13 @@ class GithubSyncService:
             headers["Authorization"] = f"Bearer {self.token}"
         return headers
 
+    def _contents_url(self) -> str:
+        return f"https://api.github.com/repos/{self.repo}/contents/{self.github_path}"
+
     async def _fetch_remote(self) -> tuple[ProgressLog | None, str | None]:
-        url = f"https://api.github.com/repos/{self.repo}/contents/progress_log.json"
+        if not self.sync_enabled:
+            return None, None
+        url = self._contents_url()
         try:
             if self._client is not None:
                 resp = await self._client.get(url, headers=self._headers(), timeout=10.0)
@@ -88,10 +103,10 @@ class GithubSyncService:
         merged = merge_progress(combined, remote) if remote else combined
         self.save_local(merged)
 
-        if not self.token:
+        if not self.sync_enabled or not self.token:
             return merged, False
 
-        url = f"https://api.github.com/repos/{self.repo}/contents/progress_log.json"
+        url = self._contents_url()
         content_b64 = base64.b64encode((merged.model_dump_json(indent=2) + "\n").encode("utf-8")).decode("ascii")
         body: dict[str, object] = {
             "message": f"Update Cabri G2 progress (Next: Day {merged.next_day})",

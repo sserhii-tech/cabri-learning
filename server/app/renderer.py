@@ -3,7 +3,7 @@ import textwrap
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 from app.epd_pack import encode_frame
-from app.models import EhleWeather, LessonData, Orientation, PixelFormat, ProgressLog, QuizData
+from app.models import EhleWeather, LessonData, Orientation, PixelFormat, ProfileConfig, ProgressLog, QuizData
 
 FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -151,11 +151,13 @@ class EinkRenderer:
         orientation: Orientation = "portrait",
         online: bool = True,
         battery_pct: int = 100,
+        profile_label: str = "",
     ) -> Image.Image:
         """Render the Home screen with study progress, EHLE strip, and weak spots."""
         img, draw, w, h = self._canvas(orientation)
         badge = f"{'ONLINE' if online else 'OFFLINE'} {battery_pct}%"
-        y = self._draw_header(draw, w, "CABRI G2 COACH", badge)
+        title = f"CABRI G2 ? {profile_label[:12].upper()}" if profile_label else "CABRI G2 COACH"
+        y = self._draw_header(draw, w, title, badge)
         cw, cy_max = self._draw_softkeys(draw, w, h, orientation, ["Lesson", "Quiz", "EHLE ATIS", "Kneeboard"])
 
         # Status card
@@ -487,3 +489,53 @@ class EinkRenderer:
             cur_y += 8
         draw.text((422, h - 40), "Press any button or knob to wake", fill=90, font=self.f_xs)
         return img
+
+    def render_settings(
+        self,
+        active_profile: ProfileConfig,
+        profiles: list[ProfileConfig],
+        bridge_url: str = "",
+        wifi_ssid: str = "",
+        sound_enabled: bool = True,
+        orientation: Orientation = "portrait",
+    ) -> Image.Image:
+        """Render the on-device e-ink Settings & Pilot Profile screen."""
+        img, draw, w, h = self._canvas(orientation)
+        y = self._draw_header(draw, w, "DEVICE SETTINGS", active_profile.id.upper()[:10])
+        cw, cy_max = self._draw_softkeys(draw, w, h, orientation, ["Next Prof", "Sound", "WiFi AP", "Home"])
+
+        card_h = 114 if orientation == "portrait" else 96
+        draw.rounded_rectangle([14, y + 8, cw - 14, y + 8 + card_h], radius=8, outline=0, width=2)
+        ssid_txt = wifi_ssid or "Not configured"
+        url_txt = (bridge_url or "Local bridge")[:36]
+        sound_txt = "ON (TTS + Chimes)" if sound_enabled else "MUTED"
+        draw.text((26, y + 18), f"Wi-Fi:   {ssid_txt[:28]}", fill=0, font=self.f_sm)
+        draw.text((26, y + 46), f"Bridge:  {url_txt}", fill=0, font=self.f_sm)
+        draw.text((26, y + 74), f"Audio:   {sound_txt}", fill=0, font=self.f_sm)
+
+        py = y + card_h + 24
+        draw.text((18, py), "PILOT PROFILES (S1 TO SWITCH)", fill=0, font=self.f_b_md)
+        py += 32
+        for prof in profiles[:5]:
+            row_h = 54 if orientation == "portrait" else 42
+            if py + row_h > cy_max - 26:
+                break
+            is_act = prof.id == active_profile.id
+            draw.rounded_rectangle(
+                [16, py, cw - 16, py + row_h],
+                radius=6,
+                fill=(0 if is_act else 255),
+                outline=0,
+                width=2,
+            )
+            fg = 255 if is_act else 0
+            sync_tag = f"GitHub: {prof.github_repo}" if prof.sync_github else "Local JSON only"
+            prefix = "> " if is_act else "  "
+            draw.text((26, py + 7), f"{prefix}{prof.display_name} ({prof.id})", fill=fg, font=self.f_b_sm)
+            if row_h >= 50:
+                draw.text((38, py + 28), sync_tag[:42], fill=fg, font=self.f_xs)
+            py += row_h + 8
+
+        draw.text((18, cy_max - 22), "S3 opens Wi-Fi / Bridge / Profile Web Portal", fill=0, font=self.f_xs)
+        return img
+

@@ -58,6 +58,7 @@ Build a dedicated, gift-ready e-ink flight-training kneeboard and desk companion
 | **Live EHLE Weather & ATIS** | Landscape | Fetches official live EHLE METAR/TAF (10 min cache). Shows active runway (**RWY 05 LH** vs **RWY 23 RH**), wind vector, headwind/crosswind vs. Cabri 35 kt hover limit, QNH, temp/dewpoint, density altitude, and **`Play ATIS`** softkey for realistic synthesized ATIS broadcast. | Shows last cached EHLE METAR with age timestamp (`CACHED 4h AGO`). |
 | **Aviation Kneeboard & Diagrams** | Landscape (flippable) | Synced automatically as part of the Offline Bundle. | **100% offline always:** (1) EHLE Airport & South-Side Helicopter Circuit Diagram (`120.730 / 123.680 / 135.180`, `-13 ft`), (2) Cabri G2 V-Speeds & NR Green Arc (`515–540 RPM`), (3) ETL / VRS / Hover / Autorotation / Hover-Engine-Failure flows, (4) Current `weak_spots_to_drill`. |
 | **Desk Idle Screen** | Landscape | Rendered right before entering deep sleep: Next Day status, top 3 Weak Spots, latest EHLE METAR & Active Runway, battery %. | Renders latest locally cached status + EHLE quick frequencies. |
+| **Settings & Profiles** | Portrait + Web Portal | E-ink Settings screen cycles active **Pilot Profile** (`alice` GitHub-synced vs. `sandbox`/custom local JSON profiles), toggles audio/TTS, displays Wi-Fi SSID & Bridge URL, and launches the **Web Settings Portal** (Bridge URL, Device Token, Wi-Fi SSID scanner/selector + password, Profile manager). | Allows local profile switching & viewing cached connection config; `Wi-Fi Setup AP` works offline directly on ESP32. |
 
 ---
 
@@ -203,6 +204,10 @@ PORT=8742
 | `GET /api/v1/audio/{audio_id}` | — | `application/octet-stream` raw 16 kHz 16-bit signed mono PCM |
 | `GET /api/v1/offline/manifest` | — | `{ version, assets: [{ name, sha256, bytes }] }` |
 | `GET /api/v1/offline/asset/{name}` | — | Raw `.epd` or `.json` file for LittleFS caching |
+| `GET /api/v1/profiles` | — | `{ active_profile_id, profiles: [{ id, display_name, sync_github, github_repo, github_path, next_day, completed_count, active }] }` |
+| `POST /api/v1/profiles` | `{ id, display_name, sync_github, github_repo?, github_path? }` | Created/updated `ProfileConfig` |
+| `POST /api/v1/profiles/{id}/select` | — | Switches active profile (all `/api/v1/*` routes also honor optional `X-Profile-Id` header) |
+| `POST /api/v1/profiles/{id}/reset` | — | Resets profile local progress JSON to default syllabus start (safe sandbox testing) |
 
 ### 7.2 ESP32-S3 Firmware (`firmware/`)
 Built with **PlatformIO** (`framework = arduino`, `board = dfrobot_firebeetle2_esp32s3` with `OPI PSRAM` enabled and **16 MB partition table**: 4 MB App0 / 4 MB App1 OTA / 8 MB LittleFS).

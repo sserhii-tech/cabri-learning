@@ -8,10 +8,13 @@
     :root { --bg:#12161c; --shell:#232830; --ink-bg:#ecebe4; --accent:#22d3ee; }
     * { box-sizing:border-box; font-family: system-ui, -apple-system, sans-serif; }
     body { margin:0; background:var(--bg); color:#e6edf3; display:flex; flex-direction:column; align-items:center; padding:16px; gap:14px; }
-    .toolbar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; background:#1b2028; padding:10px 14px; border-radius:10px; border:1px solid #30363d; }
+    .toolbar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; background:#1b2028; padding:10px 14px; border-radius:10px; border:1px solid #30363d; max-width:96vw; }
     .toolbar label { font-size:13px; display:flex; align-items:center; gap:6px; }
-    .toolbar input[type=text], .toolbar input[type=password] { background:#0d1117; color:#fff; border:1px solid #30363d; border-radius:6px; padding:4px 8px; width:160px; }
-    .toolbar button { background:#2d333b; color:#fff; border:1px solid #444c56; border-radius:6px; padding:5px 10px; cursor:pointer; }
+    .toolbar button, .modal button { background:#2d333b; color:#fff; border:1px solid #444c56; border-radius:6px; padding:6px 11px; cursor:pointer; font-size:13px; }
+    .toolbar button:hover, .modal button:hover { background:#38404a; }
+    .btn-primary { background:#0e7490 !important; border-color:#22d3ee !important; font-weight:600; }
+    .btn-danger { background:#7f1d1d !important; border-color:#ef4444 !important; }
+    .pill-badge { background:#0d1117; border:1px solid #30363d; padding:3px 9px; border-radius:999px; font-size:12px; color:#22d3ee; }
     .device { background:var(--shell); border-radius:18px; padding:16px; box-shadow:0 20px 50px rgba(0,0,0,.6); display:flex; gap:14px; border:2px solid #39404b; transition:all .2s; }
     .device.portrait { flex-direction:column; align-items:center; }
     .device.landscape { flex-direction:row; align-items:center; }
@@ -35,15 +38,28 @@
     .encoder { display:flex; gap:4px; align-items:center; background:#181c22; padding:6px; border-radius:999px; border:2px solid #4d5665; }
     .encoder button { width:34px; height:34px; border-radius:50%; border:none; background:#323944; color:#fff; font-weight:700; cursor:pointer; }
     .log { width:820px; max-width:96vw; background:#0d1117; border:1px solid #30363d; border-radius:8px; padding:10px; font-family:monospace; font-size:12px; height:120px; overflow:auto; color:#8b949e; }
+    .modal-backdrop { position:fixed; inset:0; background:rgba(0,0,0,.72); display:none; align-items:center; justify-content:center; z-index:100; padding:16px; }
+    .modal-backdrop.open { display:flex; }
+    .modal { background:#161b22; border:1px solid #30363d; border-radius:14px; width:560px; max-width:100%; max-height:90vh; overflow:auto; padding:18px; display:flex; flex-direction:column; gap:14px; }
+    .modal-header { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #30363d; padding-bottom:10px; }
+    .modal-header h2 { margin:0; font-size:18px; }
+    .card { background:#0d1117; border:1px solid #30363d; border-radius:10px; padding:12px; display:flex; flex-direction:column; gap:8px; }
+    .card h3 { margin:0 0 4px 0; font-size:14px; color:#22d3ee; text-transform:uppercase; letter-spacing:.04em; }
+    .field { display:flex; flex-direction:column; gap:4px; font-size:12px; color:#8b949e; }
+    .field input, .field select { background:#161b22; color:#fff; border:1px solid #30363d; border-radius:6px; padding:7px 9px; font-size:13px; }
+    .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    .profile-row { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px; border:1px solid #30363d; border-radius:8px; background:#161b22; }
+    .profile-row.active { border-color:#22d3ee; }
+    .muted { font-size:12px; color:#8b949e; }
   </style>
 </head>
 <body>
   <div class="toolbar">
     <strong>Cabri G2 Hardware Emulator</strong>
-    <label>Bridge <input id="baseUrlInput" type="text" placeholder="https://cabri.oliebol.synology.me" style="width:230px;" /></label>
-    <label>Token <input id="tokenInput" type="password" placeholder="Paste DEVICE_TOKEN" autocomplete="off" /></label>
-    <button id="connectBtn">Connect</button>
-    <label><input id="offlineToggle" type="checkbox" /> Offline Flight-Bag Mode</label>
+    <span id="activeProfileBadge" class="pill-badge">Profile: —</span>
+    <button id="openSettingsBtn" class="btn-primary">⚙ Settings &amp; Profiles</button>
+    <button id="einkSettingsBtn">E-Ink Settings</button>
+    <label><input id="offlineToggle" type="checkbox" /> Offline Mode</label>
     <label><input id="simFlash" type="checkbox" checked /> Sim E-Ink Flash</label>
     <button id="syncOfflineBtn">Sync Offline Pack</button>
     <button id="flipBtn">Rotate 90° (2x HOME)</button>
@@ -75,8 +91,98 @@
 
   <div id="log" class="log"></div>
 
+  <!-- Settings & Captive Portal Modal (mirrors Phase 2 ESP32-S3 Web Setup Portal) -->
+  <div id="settingsModal" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>Cabri G2 Settings &amp; Setup Portal</h2>
+        <button id="closeSettingsBtn">Close</button>
+      </div>
+
+      <div class="card">
+        <h3>1. Bridge Connection</h3>
+        <label class="field">
+          <span>Bridge URL</span>
+          <input id="baseUrlInput" type="text" placeholder="https://cabri.oliebol.synology.me" />
+        </label>
+        <label class="field">
+          <span>Device Token (Bearer)</span>
+          <input id="tokenInput" type="password" placeholder="Paste DEVICE_TOKEN" autocomplete="off" />
+        </label>
+        <div class="row">
+          <button id="connectBtn" class="btn-primary">Save &amp; Connect</button>
+          <span id="connStatus" class="muted"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>2. Wi-Fi Network (ESP32 Captive Portal Preview)</h3>
+        <div class="row">
+          <button id="scanWifiBtn">Scan Wi-Fi Networks</button>
+          <span id="wifiSavedStatus" class="muted"></span>
+        </div>
+        <label class="field">
+          <span>Select Network (SSID)</span>
+          <select id="wifiSsidSelect">
+            <option value="">-- Click Scan or enter custom SSID below --</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Manual / Custom SSID</span>
+          <input id="wifiCustomSsid" type="text" placeholder="e.g. HomeWiFi-5G or iPhone Hotspot" />
+        </label>
+        <label class="field">
+          <span>Wi-Fi Password</span>
+          <input id="wifiPasswordInput" type="password" placeholder="WPA2/WPA3 passphrase" autocomplete="off" />
+        </label>
+        <div class="row">
+          <button id="saveWifiBtn">Save Wi-Fi Config</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>3. Pilot Profiles (Isolated Progress JSONs)</h3>
+        <div id="profileList" style="display:flex; flex-direction:column; gap:6px;"></div>
+        <hr style="border:none; border-top:1px solid #30363d; width:100%;" />
+        <div class="row">
+          <label class="field" style="flex:1; min-width:120px;">
+            <span>New Profile ID</span>
+            <input id="newProfId" type="text" placeholder="serhii" />
+          </label>
+          <label class="field" style="flex:2; min-width:160px;">
+            <span>Display Name</span>
+            <input id="newProfName" type="text" placeholder="Serhii (Test)" />
+          </label>
+        </div>
+        <label style="font-size:12px; display:flex; align-items:center; gap:6px;">
+          <input id="newProfSync" type="checkbox" /> Enable 2-way GitHub sync (leave unchecked for local sandbox JSON)
+        </label>
+        <div class="row">
+          <label class="field" style="flex:2;">
+            <span>GitHub Repo (optional)</span>
+            <input id="newProfRepo" type="text" placeholder="yaroslawaalice-W/cabri-g2-coach" />
+          </label>
+          <label class="field" style="flex:1;">
+            <span>JSON Path</span>
+            <input id="newProfPath" type="text" value="progress_log.json" />
+          </label>
+        </div>
+        <div class="row">
+          <button id="createProfileBtn" class="btn-primary">+ Create / Update Profile</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
 <script>
 const GRAY = [18, 96, 178, 236];
+const SIM_WIFI_NETWORKS = [
+  { ssid: "Home-WiFi-2.4G", rssi: -46 },
+  { ssid: "Alice-iPhone-Hotspot", rssi: -58 },
+  { ssid: "EHLE-FlightSchool-Guest", rssi: -71 },
+  { ssid: "Hangar-3-Ops", rssi: -82 },
+];
+
 const state = {
   screen: "home",
   orientation: "portrait",
@@ -90,9 +196,13 @@ const state = {
   replyId: "",
   audioId: "",
   rtMode: false,
+  soundEnabled: true,
   offline: false,
   offlineCache: {},
   pendingSync: [],
+  profiles: [],
+  activeProfileId: localStorage.getItem("cabri_profile_id") || "",
+  wifiSsid: localStorage.getItem("cabri_wifi_ssid") || "Home-WiFi-2.4G",
 };
 
 const canvas = document.getElementById("epdCanvas");
@@ -101,6 +211,10 @@ const deviceEl = document.getElementById("device");
 const pttBtn = document.getElementById("pttBtn");
 const homeBtn = document.getElementById("homeBtn");
 const logEl = document.getElementById("log");
+const settingsModal = document.getElementById("settingsModal");
+const baseUrlInput = document.getElementById("baseUrlInput");
+const tokenInput = document.getElementById("tokenInput");
+const activeProfileBadge = document.getElementById("activeProfileBadge");
 
 function log(msg) {
   const ts = new Date().toLocaleTimeString();
@@ -110,16 +224,25 @@ function log(msg) {
 }
 
 function apiUrl(path) {
-  const base = (document.getElementById("baseUrlInput").value || "").trim().replace(/\/+$/, "");
+  const base = (baseUrlInput.value || "").trim().replace(/\/+$/, "");
   return base ? `${base}${path}` : path;
 }
 
 function authHeaders() {
-  return { Authorization: "Bearer " + document.getElementById("tokenInput").value.trim() };
+  const h = { Authorization: "Bearer " + tokenInput.value.trim() };
+  if (state.activeProfileId) h["X-Profile-Id"] = state.activeProfileId;
+  return h;
+}
+
+function openSettingsModal() {
+  settingsModal.classList.add("open");
+  loadProfiles();
+}
+function closeSettingsModal() {
+  settingsModal.classList.remove("open");
 }
 
 function renderPackedEpd(bytes, pixelFormat, targetOrientation) {
-  // Decode physical 800x480 panel bytes
   const panel = new Uint8ClampedArray(800 * 480);
   if (pixelFormat === "4gray") {
     let idx = 0;
@@ -151,7 +274,6 @@ function renderPackedEpd(bytes, pixelFormat, targetOrientation) {
       const v = panel[py * 800 + px];
       let dx = px, dy = py;
       if (targetOrientation === "portrait") {
-        // Inverse of ROTATE_90 CCW: portrait (x, y) mapped to panel (y, 479-x)
         dx = 479 - py;
         dy = px;
       }
@@ -170,6 +292,97 @@ function renderPackedEpd(bytes, pixelFormat, targetOrientation) {
   }
 }
 
+async function loadProfiles() {
+  if (!tokenInput.value.trim()) return;
+  try {
+    const resp = await fetch(apiUrl("/api/v1/profiles"), { headers: authHeaders() });
+    if (!resp.ok) {
+      document.getElementById("connStatus").textContent = `Auth error (${resp.status})`;
+      return;
+    }
+    const data = await resp.json();
+    state.profiles = data.profiles || [];
+    if (!state.activeProfileId) {
+      state.activeProfileId = data.active_profile_id;
+    }
+    const activeObj = state.profiles.find(p => p.id === state.activeProfileId) || state.profiles[0];
+    if (activeObj) {
+      state.activeProfileId = activeObj.id;
+      localStorage.setItem("cabri_profile_id", activeObj.id);
+      activeProfileBadge.textContent = `Profile: ${activeObj.display_name} (Day ${activeObj.next_day})`;
+    }
+    document.getElementById("connStatus").textContent = "Connected";
+    renderProfileList();
+  } catch (err) {
+    document.getElementById("connStatus").textContent = "Connection failed";
+    log(`Profile load failed: ${err.message}`);
+  }
+}
+
+function renderProfileList() {
+  const listEl = document.getElementById("profileList");
+  listEl.textContent = "";
+  for (const p of state.profiles) {
+    const row = document.createElement("div");
+    row.className = "profile-row" + (p.id === state.activeProfileId ? " active" : "");
+
+    const info = document.createElement("div");
+    const title = document.createElement("div");
+    title.style.fontWeight = "600";
+    title.textContent = `${p.display_name} (${p.id})`;
+    const sub = document.createElement("div");
+    sub.className = "muted";
+    sub.textContent = `Day ${p.next_day} (${p.completed_count}/37) • ${p.sync_github ? "GitHub: " + p.github_repo : "Local JSON"}`;
+    info.appendChild(title);
+    info.appendChild(sub);
+
+    const actions = document.createElement("div");
+    actions.className = "row";
+    const useBtn = document.createElement("button");
+    useBtn.textContent = p.id === state.activeProfileId ? "Active" : "Switch";
+    if (p.id === state.activeProfileId) useBtn.className = "btn-primary";
+    useBtn.addEventListener("click", () => selectProfile(p.id));
+    actions.appendChild(useBtn);
+
+    if (!p.sync_github) {
+      const resetBtn = document.createElement("button");
+      resetBtn.textContent = "Reset";
+      resetBtn.className = "btn-danger";
+      resetBtn.addEventListener("click", () => resetProfile(p.id));
+      actions.appendChild(resetBtn);
+    }
+
+    row.appendChild(info);
+    row.appendChild(actions);
+    listEl.appendChild(row);
+  }
+}
+
+async function selectProfile(profileId) {
+  const resp = await fetch(apiUrl(`/api/v1/profiles/${encodeURIComponent(profileId)}/select`), {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!resp.ok) { log(`Profile switch failed (${resp.status})`); return; }
+  state.activeProfileId = profileId;
+  localStorage.setItem("cabri_profile_id", profileId);
+  state.offlineCache = {};
+  log(`Switched active profile -> ${profileId}`);
+  await loadProfiles();
+  await fetchScreen(state.screen);
+}
+
+async function resetProfile(profileId) {
+  const resp = await fetch(apiUrl(`/api/v1/profiles/${encodeURIComponent(profileId)}/reset`), {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!resp.ok) { log(`Reset failed (${resp.status})`); return; }
+  log(`Reset local progress for profile '${profileId}' to Day 1.`);
+  await loadProfiles();
+  await fetchScreen(state.screen);
+}
+
 async function fetchScreen(screenId, extra = {}) {
   state.screen = screenId;
   if (state.offline) {
@@ -182,10 +395,17 @@ async function fetchScreen(screenId, extra = {}) {
     chosen: state.chosen,
     reply_id: state.replyId,
     online: "true",
+    wifi_ssid: state.wifiSsid,
+    bridge_url: baseUrlInput.value.trim(),
+    sound: state.soundEnabled ? "true" : "false",
     ...extra,
   });
   const resp = await fetch(apiUrl(`/api/v1/screen/${screenId}?${params}`), { headers: authHeaders() });
-  if (!resp.ok) { log(`Screen error ${resp.status}`); return; }
+  if (!resp.ok) {
+    log(`Screen error ${resp.status} — check Bridge URL / Token in Settings`);
+    if (resp.status === 401) openSettingsModal();
+    return;
+  }
   const fmt = resp.headers.get("X-Pixel-Format") || "1bit";
   const actualOrient = resp.headers.get("X-Orientation") || state.orientation;
   state.orientation = actualOrient;
@@ -193,7 +413,7 @@ async function fetchScreen(screenId, extra = {}) {
   state.audioId = resp.headers.get("X-Audio-Id") || "";
   const buf = new Uint8Array(await resp.arrayBuffer());
   renderPackedEpd(buf, fmt, actualOrient);
-  log(`Rendered ${screenId} (${actualOrient}, ${fmt}, ${buf.length}B, page ${state.page + 1}/${state.totalPages})`);
+  log(`Rendered ${screenId} [${state.activeProfileId || "default"}] (${actualOrient}, ${fmt}, ${buf.length}B, page ${state.page + 1}/${state.totalPages})`);
 }
 
 function renderOfflineScreen(screenId) {
@@ -212,10 +432,10 @@ function renderOfflineScreen(screenId) {
   const entry = map[screenId] || map.idle;
   const asset = state.offlineCache[entry[0]];
   if (!asset) { log(`Offline asset ${entry[0]} not cached yet — click Sync Offline Pack first!`); return; }
-  if (screenId === "lesson") {
-    state.totalPages = state.offlineCache["lesson_meta.json"]?.pages || 1;
-  } else if (screenId === "quiz_q" || screenId === "quiz_e") {
-    state.totalPages = state.offlineCache["quiz_0.json"]?.questions?.length || 1;
+  if (screenId === "lesson" && state.offlineCache["lesson_meta.json"]) {
+    state.totalPages = state.offlineCache["lesson_meta.json"].pages || 1;
+  } else if ((screenId === "quiz_q" || screenId === "quiz_e") && state.offlineCache["quiz_0.json"]) {
+    state.totalPages = state.offlineCache["quiz_0.json"].questions.length || 1;
   } else {
     state.totalPages = 1;
   }
@@ -231,7 +451,6 @@ async function syncOfflinePack() {
   const man = await mResp.json();
   for (const a of man.assets) {
     const r = await fetch(apiUrl(`/api/v1/offline/asset/${a.name}`), { headers: authHeaders() });
-    if (!r.ok) { log(`Asset error ${a.name}: ${r.status}`); continue; }
     if (a.name.endsWith(".json")) {
       state.offlineCache[a.name] = await r.json();
     } else {
@@ -242,6 +461,7 @@ async function syncOfflinePack() {
 }
 
 async function playPcmAudio(audioId) {
+  if (!state.soundEnabled) { log("Audio muted in Settings."); return; }
   if (!audioId) { log("No audio clip available for this screen."); return; }
   const resp = await fetch(apiUrl(`/api/v1/audio/${audioId}`), { headers: authHeaders() });
   if (!resp.ok) { log("Audio fetch failed"); return; }
@@ -270,7 +490,6 @@ async function startQuiz(count = 10) {
     headers: { ...authHeaders(), "Content-Type": "application/json" },
     body: JSON.stringify({ count }),
   });
-  if (!resp.ok) { log(`Quiz generate error ${resp.status}`); return; }
   const data = await resp.json();
   state.quizId = data.quiz_id;
   state.quizMeta = data;
@@ -283,6 +502,15 @@ async function handleSoftkey(idx) {
     if (idx === 1) await startQuiz(10);
     if (idx === 2) { state.orientation = "landscape"; await fetchScreen("ehle_atis"); }
     if (idx === 3) { state.orientation = "landscape"; await fetchScreen("ehle_circuit"); }
+  } else if (state.screen === "settings") {
+    if (idx === 0 && state.profiles.length > 0) {
+      const cur = state.profiles.findIndex(p => p.id === state.activeProfileId);
+      const next = state.profiles[(cur + 1) % state.profiles.length];
+      await selectProfile(next.id);
+    }
+    if (idx === 1) { state.soundEnabled = !state.soundEnabled; await fetchScreen("settings"); }
+    if (idx === 2) openSettingsModal();
+    if (idx === 3) { state.orientation = "portrait"; await fetchScreen("home"); }
   } else if (state.screen === "lesson") {
     if (idx === 0 && state.page > 0) { state.page--; await fetchScreen("lesson"); }
     if (idx === 1 && state.page + 1 < state.totalPages) { state.page++; await fetchScreen("lesson"); }
@@ -290,7 +518,8 @@ async function handleSoftkey(idx) {
     if (idx === 3 && !state.offline) {
       const h = await (await fetch(apiUrl("/api/v1/health"), { headers: authHeaders() })).json();
       await fetch(apiUrl("/api/v1/lesson/complete"), { method:"POST", headers:{...authHeaders(),"Content-Type":"application/json"}, body: JSON.stringify({ day: h.next_day }) });
-      log(`Marked Day ${h.next_day} complete!`);
+      log(`Marked Day ${h.next_day} complete for ${state.activeProfileId}!`);
+      await loadProfiles();
       state.orientation = "portrait";
       await fetchScreen("home");
     }
@@ -359,41 +588,35 @@ document.querySelectorAll(".btn[data-sk]").forEach(btn => {
   btn.addEventListener("click", () => handleSoftkey(parseInt(btn.dataset.sk, 10)));
 });
 
-// HOME button: short click = Home, double-click = Rotate 90°, long press (>=700ms) = Desk Idle
-let homeHoldTimer = null;
+let homePressTimer = null;
 let homeLongPressed = false;
-let homeClickTimer = null;
 homeBtn.addEventListener("mousedown", () => {
   homeLongPressed = false;
-  homeHoldTimer = setTimeout(() => {
+  homePressTimer = setTimeout(() => {
     homeLongPressed = true;
     state.orientation = "landscape";
     fetchScreen("idle");
   }, 700);
 });
-homeBtn.addEventListener("mouseup", () => {
-  if (homeHoldTimer) { clearTimeout(homeHoldTimer); homeHoldTimer = null; }
-});
-homeBtn.addEventListener("mouseleave", () => {
-  if (homeHoldTimer) { clearTimeout(homeHoldTimer); homeHoldTimer = null; }
-});
+function cancelHomeHold() {
+  if (homePressTimer) { clearTimeout(homePressTimer); homePressTimer = null; }
+}
+homeBtn.addEventListener("mouseup", cancelHomeHold);
+homeBtn.addEventListener("mouseleave", cancelHomeHold);
 homeBtn.addEventListener("click", () => {
   if (homeLongPressed) { homeLongPressed = false; return; }
-  if (homeClickTimer) {
-    clearTimeout(homeClickTimer);
-    homeClickTimer = null;
-    state.orientation = state.orientation === "portrait" ? "landscape" : "portrait";
-    fetchScreen(state.screen);
-  } else {
-    homeClickTimer = setTimeout(() => {
-      homeClickTimer = null;
-      state.orientation = "portrait";
-      state.page = 0;
-      fetchScreen("home");
-    }, 240);
-  }
+  state.orientation = "portrait";
+  state.page = 0;
+  fetchScreen("home");
+});
+homeBtn.addEventListener("dblclick", () => {
+  state.orientation = state.orientation === "portrait" ? "landscape" : "portrait";
+  fetchScreen(state.screen);
 });
 
+document.getElementById("openSettingsBtn").addEventListener("click", openSettingsModal);
+document.getElementById("closeSettingsBtn").addEventListener("click", closeSettingsModal);
+document.getElementById("einkSettingsBtn").addEventListener("click", () => { state.orientation = "portrait"; fetchScreen("settings"); });
 document.getElementById("flipBtn").addEventListener("click", () => { state.orientation = state.orientation === "portrait" ? "landscape" : "portrait"; fetchScreen(state.screen); });
 document.getElementById("idleBtn").addEventListener("click", () => { state.orientation = "landscape"; fetchScreen("idle"); });
 document.getElementById("syncOfflineBtn").addEventListener("click", syncOfflinePack);
@@ -402,11 +625,56 @@ document.getElementById("encCW").addEventListener("click", () => { if (state.pag
 document.getElementById("encCCW").addEventListener("click", () => { if (state.page > 0) { state.page--; fetchScreen(state.screen); } });
 document.getElementById("encPush").addEventListener("click", () => handleSoftkey(0));
 
-// Real browser mic -> 16kHz WAV PTT upload
+// Settings Portal Controls: Wi-Fi scan/save + Profile creation
+document.getElementById("scanWifiBtn").addEventListener("click", () => {
+  const sel = document.getElementById("wifiSsidSelect");
+  sel.textContent = "";
+  for (const net of SIM_WIFI_NETWORKS) {
+    const opt = document.createElement("option");
+    opt.value = net.ssid;
+    opt.textContent = `${net.ssid} (${net.rssi} dBm)`;
+    if (net.ssid === state.wifiSsid) opt.selected = true;
+    sel.appendChild(opt);
+  }
+  document.getElementById("wifiSavedStatus").textContent = `Found ${SIM_WIFI_NETWORKS.length} networks (simulated)`;
+});
+
+document.getElementById("saveWifiBtn").addEventListener("click", () => {
+  const chosen = document.getElementById("wifiCustomSsid").value.trim() || document.getElementById("wifiSsidSelect").value.trim();
+  const pwd = document.getElementById("wifiPasswordInput").value;
+  if (!chosen) { document.getElementById("wifiSavedStatus").textContent = "Select or enter an SSID first"; return; }
+  state.wifiSsid = chosen;
+  localStorage.setItem("cabri_wifi_ssid", chosen);
+  document.getElementById("wifiSavedStatus").textContent = `Saved '${chosen}' (${pwd ? "password set" : "open"})`;
+  log(`Wi-Fi config saved (emulator preview): SSID='${chosen}'`);
+  if (state.screen === "settings") fetchScreen("settings");
+});
+
+document.getElementById("createProfileBtn").addEventListener("click", async () => {
+  const payload = {
+    id: document.getElementById("newProfId").value.trim().toLowerCase(),
+    display_name: document.getElementById("newProfName").value.trim(),
+    sync_github: document.getElementById("newProfSync").checked,
+    github_repo: document.getElementById("newProfRepo").value.trim(),
+    github_path: document.getElementById("newProfPath").value.trim() || "progress_log.json",
+  };
+  if (!payload.id) { log("Profile ID is required (lowercase letters/numbers/-/_)."); return; }
+  const resp = await fetch(apiUrl("/api/v1/profiles"), {
+    method: "POST",
+    headers: { ...authHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) { log(`Create profile failed (${resp.status})`); return; }
+  document.getElementById("newProfId").value = "";
+  document.getElementById("newProfName").value = "";
+  log(`Saved profile '${payload.id}'`);
+  await loadProfiles();
+});
+
+// Real browser mic -> 16kHz mono WAV PTT upload
 let mediaRec = null, chunks = [], pttKeyed = false;
 async function startPtt() {
   if (state.offline) { log("Wi-Fi required for live PTT coach."); return; }
-  if (pttKeyed) return;
   pttKeyed = true;
   pttBtn.classList.add("recording");
   log("PTT keyed — listening...");
@@ -421,7 +689,7 @@ async function startPtt() {
     mediaRec.ondataavailable = (e) => chunks.push(e.data);
     mediaRec.start();
   } catch {
-    log("Mic permission denied — will send demo PTT trigger on release.");
+    if (pttKeyed) log("Mic permission denied — will send demo PTT trigger on release.");
   }
 }
 async function stopPtt() {
@@ -429,34 +697,34 @@ async function stopPtt() {
   if (!pttBtn.classList.contains("recording")) return;
   pttBtn.classList.remove("recording");
   pttBtn.classList.add("thinking");
-  let wavBytes = new Uint8Array([82,73,70,70,36,0,0,0,87,65,86,69,102,109,116,32,16,0,0,0,1,0,1,0,128,62,0,0,0,125,0,0,2,0,16,0,100,97,116,97,0,0,0,0]);
-  if (mediaRec && mediaRec.state !== "inactive") {
-    const rec = mediaRec;
-    mediaRec = null;
-    await new Promise((res) => { rec.onstop = res; rec.stop(); });
-    rec.stream.getTracks().forEach(t => t.stop());
-    try {
-      const rawBuf = await new Blob(chunks).arrayBuffer();
-      const actx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
-      const decoded = await actx.decodeAudioData(rawBuf);
-      const mono = decoded.getChannelData(0);
-      const pcmLen = mono.length * 2;
-      const out = new ArrayBuffer(44 + pcmLen);
-      const dv = new DataView(out);
-      const ws = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
-      ws(0, "RIFF"); dv.setUint32(4, 36 + pcmLen, true); ws(8, "WAVE");
-      ws(12, "fmt "); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
-      dv.setUint32(24, 16000, true); dv.setUint32(28, 32000, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
-      ws(36, "data"); dv.setUint32(40, pcmLen, true);
-      for (let i = 0; i < mono.length; i++) {
-        const s = Math.max(-1, Math.min(1, mono[i]));
-        dv.setInt16(44 + i * 2, s < 0 ? s * 32768 : s * 32767, true);
-      }
-      wavBytes = new Uint8Array(out);
-    } catch { log("Using fallback demo WAV payload."); }
-  }
-  const mode = state.rtMode ? "rt_drill" : "coach";
   try {
+    let wavBytes = new Uint8Array([82,73,70,70,36,0,0,0,87,65,86,69,102,109,116,32,16,0,0,0,1,0,1,0,128,62,0,0,0,125,0,0,2,0,16,0,100,97,116,97,0,0,0,0]);
+    if (mediaRec && mediaRec.state !== "inactive") {
+      const rec = mediaRec;
+      mediaRec = null;
+      await new Promise((res) => { rec.onstop = res; rec.stop(); });
+      rec.stream.getTracks().forEach(t => t.stop());
+      try {
+        const rawBuf = await new Blob(chunks).arrayBuffer();
+        const actx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+        const decoded = await actx.decodeAudioData(rawBuf);
+        const mono = decoded.getChannelData(0);
+        const pcmLen = mono.length * 2;
+        const out = new ArrayBuffer(44 + pcmLen);
+        const dv = new DataView(out);
+        const ws = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+        ws(0, "RIFF"); dv.setUint32(4, 36 + pcmLen, true); ws(8, "WAVE");
+        ws(12, "fmt "); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+        dv.setUint32(24, 16000, true); dv.setUint32(28, 32000, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+        ws(36, "data"); dv.setUint32(40, pcmLen, true);
+        for (let i = 0; i < mono.length; i++) {
+          const s = Math.max(-1, Math.min(1, mono[i]));
+          dv.setInt16(44 + i * 2, s < 0 ? s * 32768 : s * 32767, true);
+        }
+        wavBytes = new Uint8Array(out);
+      } catch { log("Using fallback demo WAV payload."); }
+    }
+    const mode = state.rtMode ? "rt_drill" : "coach";
     const resp = await fetch(apiUrl(`/api/v1/voice/ptt?mode=${mode}`), {
       method: "POST",
       headers: { ...authHeaders(), "Content-Type": "audio/wav" },
@@ -483,30 +751,28 @@ pttBtn.addEventListener("mouseleave", stopPtt);
 pttBtn.addEventListener("touchstart", (e) => { e.preventDefault(); startPtt(); });
 pttBtn.addEventListener("touchend", (e) => { e.preventDefault(); stopPtt(); });
 
-const baseUrlInput = document.getElementById("baseUrlInput");
+// Init saved Bridge URL, Token, Wi-Fi & Profiles
 const defaultBase = window.location.protocol.startsWith("http") ? window.location.origin : "https://cabri.oliebol.synology.me";
 baseUrlInput.value = localStorage.getItem("cabri_bridge_url") || defaultBase;
-
-const tokenInput = document.getElementById("tokenInput");
 const savedToken = localStorage.getItem("cabri_device_token") || "";
 if (savedToken) tokenInput.value = savedToken;
+document.getElementById("wifiCustomSsid").value = state.wifiSsid;
 
-document.getElementById("connectBtn").addEventListener("click", () => {
+document.getElementById("connectBtn").addEventListener("click", async () => {
   localStorage.setItem("cabri_bridge_url", baseUrlInput.value.trim());
   localStorage.setItem("cabri_device_token", tokenInput.value.trim());
-  fetchScreen("home");
+  await loadProfiles();
+  await fetchScreen("home");
+  closeSettingsModal();
 });
-baseUrlInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") document.getElementById("connectBtn").click();
-});
-tokenInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") document.getElementById("connectBtn").click();
-});
+tokenInput.addEventListener("keydown", (e) => { if (e.key === "Enter") document.getElementById("connectBtn").click(); });
+baseUrlInput.addEventListener("keydown", (e) => { if (e.key === "Enter") document.getElementById("connectBtn").click(); });
 
 if (savedToken) {
-  fetchScreen("home");
+  loadProfiles().then(() => fetchScreen("home"));
 } else {
-  log("Enter your DEVICE_TOKEN above and click Connect to load the emulator.");
+  log("Open ⚙ Settings & Profiles to enter your Bridge URL and DEVICE_TOKEN.");
+  openSettingsModal();
 }
 </script>
 </body>

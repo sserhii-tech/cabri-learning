@@ -1,9 +1,11 @@
+import re
 from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 
 Orientation = Literal["portrait", "landscape"]
 PixelFormat = Literal["1bit", "4gray"]
+PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 
 
 class QuizHistoryItem(BaseModel):
@@ -99,3 +101,29 @@ class OfflineManifest(BaseModel):
     version: str
     generated_at_utc: str
     assets: list[OfflineAssetEntry]
+
+
+class ProfileConfig(BaseModel):
+    id: str
+    display_name: str
+    sync_github: bool = False
+    github_repo: str = ""
+    github_path: str = "progress_log.json"
+
+    @field_validator("id")
+    @classmethod
+    def validate_profile_id(cls, v: str) -> str:
+        norm = v.strip().lower()
+        if not PROFILE_ID_RE.fullmatch(norm):
+            raise ValueError("profile id must match [a-z0-9][a-z0-9_-]{0,31}")
+        return norm
+
+
+class ProfileCreateRequest(ProfileConfig):
+    pass
+
+
+class ProfileSummary(ProfileConfig):
+    next_day: int = 1
+    completed_count: int = 0
+    active: bool = False

@@ -206,7 +206,7 @@ def test_offline_manifest_rebuild_regenerates_lesson_when_day_advances(tmp_path:
     assert meta2["day"] == initial_day + 1
 
     # Also test stale state["lesson"] when progress_log.json advances externally without lesson_complete
-    prog_file = tmp_path / "progress_log.json"
+    prog_file = tmp_path / "profiles" / "alice" / "progress_log.json"
     prog_data = prog_file.read_text(encoding="utf-8")
     prog_file.write_text(prog_data.replace(f'"next_day": {initial_day + 1}', f'"next_day": {initial_day + 2}'), encoding="utf-8")
 

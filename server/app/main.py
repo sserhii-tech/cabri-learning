@@ -15,6 +15,9 @@ from app.models import (
     LessonPrepareRequest,
     Orientation,
     PixelFormat,
+    ProfileConfig,
+    ProfileCreateRequest,
+    ProfileSummary,
     ProgressLog,
     QuizData,
     QuizGenerateRequest,
@@ -22,6 +25,7 @@ from app.models import (
     QuizSubmitRequest,
 )
 from app.offline_packer import OfflinePacker
+from app.profiles import ProfileStore
 from app.renderer import EinkRenderer
 from app.upstream_sync import UpstreamSyncService
 
@@ -33,24 +37,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
 
-    app = FastAPI(title="Cabri G2 E-Ink Bridge", version="0.1.0")
+    app = FastAPI(title="Cabri G2 E-Ink Bridge", version="0.2.0")
     app.add_middleware(
         CORSMiddleware,
         allow_origin_regex=r"^(https?://(localhost|127\.0\.0\.1)(:\d+)?|null)$",
         allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type"],
+        allow_headers=["Authorization", "Content-Type", "X-Profile-Id"],
         expose_headers=["X-Pixel-Format", "X-Orientation", "X-Total-Pages", "X-Audio-Id"],
     )
+
     renderer = EinkRenderer()
+    profile_store = ProfileStore(cfg.data_dir, default_github_repo=cfg.github_repo)
     upstream = UpstreamSyncService(cfg.github_repo, cfg.data_dir)
-    github = GithubSyncService(cfg.github_repo, cfg.github_token, cfg.data_dir)
     weather_svc = EhleWeatherService(cfg.data_dir, cfg.ehle_metar_cache_seconds)
     gemini = GeminiCoachService(cfg.gemini_api_key, cfg.gemini_model, cfg.gemini_tts_model, cfg.allow_mock_ai)
-    packer = OfflinePacker(cfg.data_dir / "offline_bundle", renderer)
 
     state: dict = {
-        "lesson": None,
+        "lessons": {},      # profile_id -> LessonData
         "quizzes": {},      # quiz_id -> QuizData
         "ptt_replies": {},  # reply_id -> {title, pages, audio_id}
         "audio_clips": {},  # audio_id -> bytes (16kHz 16-bit mono PCM)
@@ -62,9 +66,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not authorization or not hmac.compare_digest(authorization, expected_auth):
             raise HTTPException(status_code=401, detail="Invalid or missing bearer token")
 
-    async def _get_context() -> tuple[ProgressLog, str]:
+    def resolve_profile(
+        x_profile_id: str | None = Header(default=None),
+        profile: str | None = Query(default=None),
+    ) -> ProfileConfig:
+        requested = profile or x_profile_id
+        try:
+            return profile_store.get_profile(requested)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    def _github_for(prof: ProfileConfig) -> GithubSyncService:
+        return GithubSyncService(
+            repo=prof.github_repo,
+            token=cfg.github_token if prof.sync_github else "",
+            cache_dir=profile_store.profile_dir(prof.id),
+            github_path=prof.github_path,
+            sync_enabled=prof.sync_github,
+        )
+
+    def _packer_for(prof: ProfileConfig) -> OfflinePacker:
+        return OfflinePacker(profile_store.profile_dir(prof.id) / "offline_bundle", renderer)
+
+    async def _get_context(prof: ProfileConfig) -> tuple[ProgressLog, str]:
         default_prog, instructions = await upstream.get_instructions_and_default()
-        progress = await github.pull_progress(default_prog)
+        fallback = default_prog if prof.sync_github else ProgressLog(completed_days=[], next_day=1)
+        progress = await _github_for(prof).pull_progress(fallback)
         return progress, instructions
 
     def _frame_response(
@@ -86,45 +113,93 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             },
         )
 
+    @app.get("/")
+    async def root():
+        return {"service": "cabri-bridge", "ok": True}
+
     @app.get("/api/v1/health", dependencies=[Depends(require_token)])
-    async def health():
-        progress, _ = await _get_context()
+    async def health(prof: ProfileConfig = Depends(resolve_profile)):
+        progress, _ = await _get_context(prof)
         wx = await weather_svc.get_weather()
-        man = packer.get_manifest()
+        man = _packer_for(prof).get_manifest()
         return {
             "ok": True,
+            "active_profile_id": prof.id,
+            "profile_name": prof.display_name,
             "next_day": progress.next_day,
             "completed_count": len(progress.completed_days),
             "ehle_rwy": f"{wx.active_rwy} {wx.circuit_dir}",
             "offline_bundle_version": man.version if man else None,
         }
 
+    @app.get("/api/v1/profiles", dependencies=[Depends(require_token)])
+    async def list_profiles():
+        default_prog, _ = await upstream.get_instructions_and_default()
+        summaries: list[ProfileSummary] = []
+        for prof in profile_store.list_profiles():
+            fallback = default_prog if prof.sync_github else ProgressLog(completed_days=[], next_day=1)
+            prog = _github_for(prof).load_local(fallback)
+            summaries.append(
+                ProfileSummary(
+                    **prof.model_dump(),
+                    next_day=prog.next_day,
+                    completed_count=len(prog.completed_days),
+                    active=(prof.id == profile_store.active_profile_id),
+                )
+            )
+        return {
+            "active_profile_id": profile_store.active_profile_id,
+            "profiles": [s.model_dump() for s in summaries],
+        }
+
+    @app.post("/api/v1/profiles", dependencies=[Depends(require_token)])
+    async def create_profile(req: ProfileCreateRequest):
+        prof = profile_store.create_or_update_profile(req)
+        return prof.model_dump()
+
+    @app.post("/api/v1/profiles/{profile_id}/select", dependencies=[Depends(require_token)])
+    async def select_profile(profile_id: str):
+        try:
+            prof = profile_store.set_active_profile(profile_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"ok": True, "active_profile_id": prof.id, "profile": prof.model_dump()}
+
+    @app.post("/api/v1/profiles/{profile_id}/reset", dependencies=[Depends(require_token)])
+    async def reset_profile(profile_id: str):
+        try:
+            fresh = profile_store.reset_profile_progress(profile_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        state["lessons"].pop(profile_id.strip().lower(), None)
+        return {"ok": True, "profile_id": profile_id.strip().lower(), "next_day": fresh.next_day}
+
     @app.post("/api/v1/lesson/prepare", dependencies=[Depends(require_token)])
-    async def lesson_prepare(req: LessonPrepareRequest):
-        progress, instructions = await _get_context()
-        cached: LessonData | None = state["lesson"]
+    async def lesson_prepare(req: LessonPrepareRequest, prof: ProfileConfig = Depends(resolve_profile)):
+        progress, instructions = await _get_context(prof)
+        cached: LessonData | None = state["lessons"].get(prof.id)
         if not req.force_refresh and cached and cached.day == progress.next_day:
             return {"day": cached.day, "title": cached.title, "pages": len(cached.pages), "cached": True}
         lesson = await gemini.generate_lesson(progress, instructions)
-        state["lesson"] = lesson
+        state["lessons"][prof.id] = lesson
         return {"day": lesson.day, "title": lesson.title, "pages": len(lesson.pages), "cached": False}
 
     @app.post("/api/v1/lesson/complete", dependencies=[Depends(require_token)])
-    async def lesson_complete(req: LessonCompleteRequest):
-        progress, _ = await _get_context()
+    async def lesson_complete(req: LessonCompleteRequest, prof: ProfileConfig = Depends(resolve_profile)):
+        progress, _ = await _get_context(prof)
         updated = progress.model_copy(
             update={
                 "completed_days": sorted(set(progress.completed_days) | {req.day}),
                 "next_day": max(progress.next_day, req.day + 1),
             }
         )
-        merged, synced = await github.push_progress(updated)
-        state["lesson"] = None
+        merged, synced = await _github_for(prof).push_progress(updated)
+        state["lessons"].pop(prof.id, None)
         return {"ok": True, "next_day": merged.next_day, "synced_github": synced}
 
     @app.post("/api/v1/quiz/generate", dependencies=[Depends(require_token)])
-    async def quiz_generate(req: QuizGenerateRequest):
-        progress, instructions = await _get_context()
+    async def quiz_generate(req: QuizGenerateRequest, prof: ProfileConfig = Depends(resolve_profile)):
+        progress, instructions = await _get_context(prof)
         quiz = await gemini.generate_quiz(progress, instructions, count=req.count)
         quiz_id = uuid.uuid4().hex[:10]
         state["quizzes"][quiz_id] = quiz
@@ -136,21 +211,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.post("/api/v1/quiz/submit", dependencies=[Depends(require_token)])
-    async def quiz_submit(req: QuizSubmitRequest):
-        progress, _ = await _get_context()
+    async def quiz_submit(req: QuizSubmitRequest, prof: ProfileConfig = Depends(resolve_profile)):
+        progress, _ = await _get_context(prof)
         updated = progress.model_copy(
             update={
                 "quiz_history": [*progress.quiz_history, QuizHistoryItem(topic=req.topic, score=req.score)],
                 "weak_spots_to_drill": [*progress.weak_spots_to_drill, *req.missed_concepts],
             }
         )
-        merged, synced = await github.push_progress(updated)
+        merged, synced = await _github_for(prof).push_progress(updated)
         return {"ok": True, "synced_github": synced, "weak_spots_count": len(merged.weak_spots_to_drill)}
 
     @app.post("/api/v1/voice/ptt", dependencies=[Depends(require_token)])
-    async def voice_ptt(request: Request, mode: str = Query(default="coach")):
+    async def voice_ptt(
+        request: Request,
+        mode: str = Query(default="coach"),
+        prof: ProfileConfig = Depends(resolve_profile),
+    ):
         wav_bytes = await request.body()
-        progress, instructions = await _get_context()
+        progress, instructions = await _get_context(prof)
         reply_text, pages = await gemini.answer_voice_ptt(wav_bytes, mode, progress, instructions)
         pcm = await gemini.synthesize_pcm16(reply_text)
         reply_id = uuid.uuid4().hex[:10]
@@ -194,26 +273,52 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         reply_id: str,
         battery: int,
         online: bool,
+        prof: ProfileConfig,
+        wifi_ssid: str = "",
+        bridge_url: str = "",
+        sound: bool = True,
     ):
-        progress, instructions = await _get_context()
+        progress, instructions = await _get_context(prof)
         wx = await weather_svc.get_weather()
 
         if screen_id == "home":
-            return renderer.render_home(progress, wx, orientation, online=online, battery_pct=battery), orientation, "1bit", 1, ""
+            return (
+                renderer.render_home(
+                    progress, wx, orientation, online=online, battery_pct=battery, profile_label=prof.id
+                ),
+                orientation,
+                "1bit",
+                1,
+                "",
+            )
+        if screen_id == "settings":
+            return (
+                renderer.render_settings(
+                    active_profile=prof,
+                    profiles=profile_store.list_profiles(),
+                    bridge_url=bridge_url,
+                    wifi_ssid=wifi_ssid,
+                    sound_enabled=sound,
+                    orientation=orientation,
+                ),
+                orientation,
+                "1bit",
+                1,
+                "",
+            )
         if screen_id == "lesson":
-            lesson: LessonData | None = state["lesson"]
+            lesson: LessonData | None = state["lessons"].get(prof.id)
             if lesson is None or lesson.day != progress.next_day:
                 lesson = await gemini.generate_lesson(progress, instructions)
-                state["lesson"] = lesson
+                state["lessons"][prof.id] = lesson
             return renderer.render_lesson_page(lesson, page, orientation), orientation, "1bit", len(lesson.pages), ""
         if screen_id == "quiz_q":
             quiz: QuizData | None = state["quizzes"].get(quiz_id)
             if not quiz:
                 raise HTTPException(status_code=404, detail="Quiz not found")
-            idx = max(0, min(page, len(quiz.questions) - 1))
-            selected = chosen.upper() if chosen else None
+            q_idx = max(0, min(page, len(quiz.questions) - 1))
             return (
-                renderer.render_quiz_question(quiz, idx, orientation, selected_opt=selected),
+                renderer.render_quiz_question(quiz, q_idx, orientation, selected_opt=(chosen.upper() or None)),
                 orientation,
                 "1bit",
                 len(quiz.questions),
@@ -223,9 +328,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             quiz = state["quizzes"].get(quiz_id)
             if not quiz:
                 raise HTTPException(status_code=404, detail="Quiz not found")
-            idx = max(0, min(page, len(quiz.questions) - 1))
-            choice = chosen.upper() if chosen else "A"
-            return renderer.render_quiz_explanation(quiz, idx, choice, orientation), orientation, "1bit", len(quiz.questions), ""
+            q_idx = max(0, min(page, len(quiz.questions) - 1))
+            return (
+                renderer.render_quiz_explanation(quiz, q_idx, (chosen or "A").upper(), orientation),
+                orientation,
+                "1bit",
+                len(quiz.questions),
+                "",
+            )
         if screen_id == "ptt":
             rep = state["ptt_replies"].get(reply_id)
             if not rep:
@@ -263,43 +373,62 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         reply_id: str = "",
         battery: int = 100,
         online: bool = True,
+        wifi_ssid: str = "",
+        bridge_url: str = "",
+        sound: bool = True,
+        prof: ProfileConfig = Depends(resolve_profile),
     ):
-        img, actual_orientation, fmt, total_pages, audio_id = await _render_screen_image(
-            screen_id, orientation, page, quiz_id, chosen, reply_id, battery, online
+        img, actual_orient, fmt, total_pages, audio_id = await _render_screen_image(
+            screen_id,
+            orientation,
+            page,
+            quiz_id,
+            chosen,
+            reply_id,
+            battery,
+            online,
+            prof,
+            wifi_ssid=wifi_ssid,
+            bridge_url=bridge_url,
+            sound=sound,
         )
-        return _frame_response(img, actual_orientation, fmt, total_pages=total_pages, audio_id=audio_id)
+        return _frame_response(img, actual_orient, fmt, total_pages=total_pages, audio_id=audio_id)
 
     @app.get("/api/v1/offline/manifest", dependencies=[Depends(require_token)])
-    async def offline_manifest(rebuild: bool = False):
+    async def offline_manifest(rebuild: bool = False, prof: ProfileConfig = Depends(resolve_profile)):
+        packer = _packer_for(prof)
         man = None if rebuild else packer.get_manifest()
         if man is None:
-            progress, instructions = await _get_context()
+            progress, instructions = await _get_context(prof)
             wx = await weather_svc.get_weather()
-            lesson: LessonData | None = state["lesson"]
+            lesson: LessonData | None = state["lessons"].get(prof.id)
             if lesson is None or lesson.day != progress.next_day:
                 lesson = await gemini.generate_lesson(progress, instructions)
-                state["lesson"] = lesson
+                state["lessons"][prof.id] = lesson
             q1 = await gemini.generate_quiz(progress, instructions, count=10)
             q2 = await gemini.generate_quiz(progress, instructions, count=10)
             man = packer.build_bundle(progress, wx, lesson, [q1, q2])
         return man
 
     @app.get("/api/v1/offline/asset/{name}", dependencies=[Depends(require_token)])
-    async def offline_asset(name: str):
+    async def offline_asset(name: str, prof: ProfileConfig = Depends(resolve_profile)):
         try:
-            data = packer.get_asset_bytes(name)
+            data = _packer_for(prof).get_asset_bytes(name)
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Offline asset not found")
         media = "application/json" if name.endswith(".json") else "application/octet-stream"
         return Response(content=data, media_type=media)
 
-    @app.get("/")
-    async def root():
-        return {"service": "cabri-bridge", "ok": True}
-
     @app.get("/debug/preview/{screen_id}", dependencies=[Depends(require_token)])
-    async def debug_preview(screen_id: str, orientation: Orientation = "portrait", page: int = 0):
-        img, _, _, _, _ = await _render_screen_image(screen_id, orientation, page, "", "", "", 95, True)
+    async def debug_preview(
+        screen_id: str,
+        orientation: Orientation = "portrait",
+        page: int = 0,
+        prof: ProfileConfig = Depends(resolve_profile),
+    ):
+        img, _, _, _, _ = await _render_screen_image(
+            screen_id, orientation, page, "", "", "", 95, True, prof
+        )
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return Response(content=buf.getvalue(), media_type="image/png")
