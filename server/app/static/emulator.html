@@ -637,8 +637,14 @@ async function handleSoftkey(idx) {
       await selectProfile(next.id);
     }
     if (idx === 1) { state.soundEnabled = !state.soundEnabled; if (!state.soundEnabled) stopPcmAudio(); await fetchScreen("settings"); }
-    if (idx === 2) openSettingsModal();
-    if (idx === 3) { state.orientation = "portrait"; await fetchScreen("home"); }
+    if (idx === 2) {
+      if (state.offline) { log("Connect to Wi-Fi to sync Offline Pack."); return; }
+      drawEinkLoadingBanner("Syncing Offline Pack...");
+      await syncOfflinePack();
+      playChime("complete");
+      await fetchScreen("settings");
+    }
+    if (idx === 3) openSettingsModal();
   } else if (state.screen === "lesson") {
     if (idx === 0 && state.page > 0) { state.page--; await fetchScreen("lesson"); }
     if (idx === 1 && state.page + 1 < state.totalPages) { state.page++; await fetchScreen("lesson"); }

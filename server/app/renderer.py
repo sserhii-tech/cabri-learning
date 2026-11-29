@@ -527,6 +527,7 @@ class EinkRenderer:
         bridge_url: str = "",
         wifi_ssid: str = "",
         sound_enabled: bool = True,
+        offline_status: str = "Not synced",
         orientation: Orientation = "portrait",
         cursor: int | None = None,
     ) -> Image.Image:
@@ -534,19 +535,21 @@ class EinkRenderer:
         img, draw, w, h = self._canvas(orientation)
         y = self._draw_header(draw, w, "DEVICE SETTINGS", active_profile.id.upper()[:10])
         cw, cy_max = self._draw_softkeys(
-            draw, w, h, orientation, ["Next Prof", "Sound", "WiFi AP", "Home"], active_idx=cursor
+            draw, w, h, orientation, ["Next Prof", "Sound", "Sync Pack", "WiFi AP"], active_idx=cursor
         )
 
-        card_h = 114 if orientation == "portrait" else 96
+        card_h = 136 if orientation == "portrait" else 118
         draw.rounded_rectangle([14, y + 8, cw - 14, y + 8 + card_h], radius=8, outline=0, width=2)
         ssid_txt = wifi_ssid or "Not configured"
         url_txt = (bridge_url or "Local bridge")[:36]
         sound_txt = "ON (TTS + Chimes)" if sound_enabled else "MUTED"
-        draw.text((26, y + 18), f"Wi-Fi:   {ssid_txt[:28]}", fill=0, font=self.f_sm)
-        draw.text((26, y + 46), f"Bridge:  {url_txt}", fill=0, font=self.f_sm)
-        draw.text((26, y + 74), f"Audio:   {sound_txt}", fill=0, font=self.f_sm)
+        step = 28 if orientation == "portrait" else 24
+        draw.text((26, y + 16), f"Wi-Fi:   {ssid_txt[:28]}", fill=0, font=self.f_sm)
+        draw.text((26, y + 16 + step), f"Bridge:  {url_txt}", fill=0, font=self.f_sm)
+        draw.text((26, y + 16 + step * 2), f"Audio:   {sound_txt}", fill=0, font=self.f_sm)
+        draw.text((26, y + 16 + step * 3), f"Offline: {offline_status[:30]}", fill=0, font=self.f_sm)
 
-        py = y + card_h + 24
+        py = y + card_h + 20
         draw.text((18, py), "PILOT PROFILES (S1 TO SWITCH)", fill=0, font=self.f_b_md)
         py += 32
         for prof in profiles[:5]:
@@ -569,6 +572,6 @@ class EinkRenderer:
                 draw.text((38, py + 28), sync_tag[:42], fill=fg, font=self.f_xs)
             py += row_h + 8
 
-        draw.text((18, cy_max - 22), "S3 opens Wi-Fi / Bridge / Profile Web Portal", fill=0, font=self.f_xs)
+        draw.text((18, cy_max - 22), "S3: Sync Flight-Bag Pack | S4: Wi-Fi Setup | HOME: Back", fill=0, font=self.f_xs)
         return img
 

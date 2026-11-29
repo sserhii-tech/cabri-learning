@@ -308,6 +308,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "",
             )
         if screen_id == "settings":
+            man = _packer_for(prof).get_manifest()
+            off_txt = f"v{man.version[:8]} ({len(man.assets)} files)" if man else "Not synced (press S3)"
             return (
                 renderer.render_settings(
                     active_profile=prof,
@@ -315,6 +317,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     bridge_url=bridge_url,
                     wifi_ssid=wifi_ssid,
                     sound_enabled=sound,
+                    offline_status=off_txt,
                     orientation=orientation,
                     cursor=cursor,
                 ),
