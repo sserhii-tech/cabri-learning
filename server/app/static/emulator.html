@@ -191,6 +191,7 @@ const state = {
   orientation: "portrait",
   page: 0,
   totalPages: 1,
+  cursor: 0,
   quizId: "",
   quizMeta: null,
   quizCorrectCount: 0,
@@ -439,6 +440,9 @@ async function resetProfile(profileId) {
 }
 
 async function fetchScreen(screenId, extra = {}) {
+  if (state.screen !== screenId) {
+    state.cursor = 0;
+  }
   state.screen = screenId;
   if (state.offline) {
     return renderOfflineScreen(screenId);
@@ -453,6 +457,7 @@ async function fetchScreen(screenId, extra = {}) {
     wifi_ssid: state.wifiSsid,
     bridge_url: baseUrlInput.value.trim(),
     sound: state.soundEnabled ? "true" : "false",
+    cursor: String(state.cursor),
     ...extra,
   });
   const resp = await fetch(apiUrl(`/api/v1/screen/${screenId}?${params}`), { headers: authHeaders() });
@@ -718,15 +723,59 @@ document.getElementById("flipBtn").addEventListener("click", () => { state.orien
 document.getElementById("idleBtn").addEventListener("click", () => { state.orientation = "landscape"; fetchScreen("idle"); });
 document.getElementById("syncOfflineBtn").addEventListener("click", () => withBusy("Syncing Offline Pack...", syncOfflinePack));
 document.getElementById("offlineToggle").addEventListener("change", (e) => { state.offline = e.target.checked; log(`Mode: ${state.offline ? "OFFLINE" : "ONLINE"}`); fetchScreen(state.screen); });
-document.getElementById("encCW").addEventListener("click", () => { if (state.page + 1 < state.totalPages) { state.page++; fetchScreen(state.screen); } });
-document.getElementById("encCCW").addEventListener("click", () => { if (state.page > 0) { state.page--; fetchScreen(state.screen); } });
+function encoderMenuSize(screenId) {
+  if (screenId === "home") return 5;
+  if (screenId === "lesson" || screenId === "ptt") return 0;
+  if (screenId === "idle") return 0;
+  return 4;
+}
+
+function handleEncoderTurn(delta) {
+  if (state.busy) return;
+  if (state.screen === "idle") {
+    state.orientation = "portrait";
+    fetchScreen("home");
+    return;
+  }
+  const menuSize = encoderMenuSize(state.screen);
+  if (menuSize > 0) {
+    state.cursor = (state.cursor + delta + menuSize) % menuSize;
+    fetchScreen(state.screen);
+    return;
+  }
+  const nextPage = state.page + delta;
+  if (nextPage >= 0 && nextPage < state.totalPages) {
+    state.page = nextPage;
+    fetchScreen(state.screen);
+  }
+}
+
+document.getElementById("encCW").addEventListener("click", () => handleEncoderTurn(1));
+document.getElementById("encCCW").addEventListener("click", () => handleEncoderTurn(-1));
+document.querySelector(".encoder").addEventListener("wheel", (e) => {
+  e.preventDefault();
+  handleEncoderTurn(e.deltaY > 0 ? 1 : -1);
+}, { passive: false });
+
 document.getElementById("encPush").addEventListener("click", () => {
   withBusy("Loading...", async () => {
-    if (state.screen === "home") {
+    if (state.screen === "idle") {
+      state.orientation = "portrait";
+      await fetchScreen("home");
+    } else if (state.screen === "home" && state.cursor === 4) {
       state.orientation = "portrait";
       await fetchScreen("settings");
-    } else {
+    } else if (state.screen === "lesson") {
+      if (state.page + 1 < state.totalPages) {
+        state.page++;
+        await fetchScreen("lesson");
+      } else {
+        await handleSoftkey(3);
+      }
+    } else if (state.screen === "ptt") {
       await handleSoftkey(0);
+    } else {
+      await handleSoftkey(state.cursor);
     }
   });
 });

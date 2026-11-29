@@ -292,6 +292,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         wifi_ssid: str = "",
         bridge_url: str = "",
         sound: bool = True,
+        cursor: int | None = None,
     ):
         progress, instructions = await _get_context(prof)
         wx = await weather_svc.get_weather()
@@ -299,7 +300,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if screen_id == "home":
             return (
                 renderer.render_home(
-                    progress, wx, orientation, online=online, battery_pct=battery, profile_label=prof.id
+                    progress, wx, orientation, online=online, battery_pct=battery, profile_label=prof.id, cursor=cursor
                 ),
                 orientation,
                 "1bit",
@@ -315,6 +316,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     wifi_ssid=wifi_ssid,
                     sound_enabled=sound,
                     orientation=orientation,
+                    cursor=cursor,
                 ),
                 orientation,
                 "1bit",
@@ -333,7 +335,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(status_code=404, detail="Quiz not found")
             q_idx = max(0, min(page, len(quiz.questions) - 1))
             return (
-                renderer.render_quiz_question(quiz, q_idx, orientation, selected_opt=(chosen.upper() or None)),
+                renderer.render_quiz_question(quiz, q_idx, orientation, selected_opt=(chosen.upper() or (["A", "B", "C", "D"][cursor] if cursor in (0, 1, 2, 3) else None))),
                 orientation,
                 "1bit",
                 len(quiz.questions),
@@ -345,7 +347,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(status_code=404, detail="Quiz not found")
             q_idx = max(0, min(page, len(quiz.questions) - 1))
             return (
-                renderer.render_quiz_explanation(quiz, q_idx, (chosen or "A").upper(), orientation),
+                renderer.render_quiz_explanation(quiz, q_idx, (chosen or "A").upper(), orientation, cursor=cursor),
                 orientation,
                 "1bit",
                 len(quiz.questions),
@@ -365,15 +367,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 rep["audio_id"],
             )
         if screen_id == "ehle_atis":
-            return renderer.render_ehle_atis(wx, orientation), orientation, "1bit", 1, ""
+            return renderer.render_ehle_atis(wx, orientation, cursor=cursor), orientation, "1bit", 1, ""
         if screen_id == "ehle_circuit":
-            return renderer.render_ehle_circuit_diagram(wx, orientation), orientation, "4gray", 1, ""
+            return renderer.render_ehle_circuit_diagram(wx, orientation, cursor=cursor), orientation, "4gray", 1, ""
         if screen_id == "cabri_limits":
-            return renderer.render_cabri_limits(orientation), orientation, "1bit", 1, ""
+            return renderer.render_cabri_limits(orientation, cursor=cursor), orientation, "1bit", 1, ""
         if screen_id == "cabri_flows":
-            return renderer.render_cabri_flows(orientation), orientation, "1bit", 1, ""
+            return renderer.render_cabri_flows(orientation, cursor=cursor), orientation, "1bit", 1, ""
         if screen_id == "weak_spots":
-            return renderer.render_weak_spots(progress, orientation), orientation, "1bit", 1, ""
+            return renderer.render_weak_spots(progress, orientation, cursor=cursor), orientation, "1bit", 1, ""
         if screen_id == "idle":
             return renderer.render_idle_dashboard(progress, wx, battery), "landscape", "4gray", 1, ""
         raise HTTPException(status_code=404, detail=f"Unknown screen_id: {screen_id}")
@@ -391,6 +393,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         wifi_ssid: str = "",
         bridge_url: str = "",
         sound: bool = True,
+        cursor: int | None = None,
         prof: ProfileConfig = Depends(resolve_profile),
     ):
         img, actual_orient, fmt, total_pages, audio_id = await _render_screen_image(
@@ -406,6 +409,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             wifi_ssid=wifi_ssid,
             bridge_url=bridge_url,
             sound=sound,
+            cursor=cursor,
         )
         return _frame_response(img, actual_orient, fmt, total_pages=total_pages, audio_id=audio_id)
 

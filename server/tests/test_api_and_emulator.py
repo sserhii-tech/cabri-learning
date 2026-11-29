@@ -246,3 +246,18 @@ def test_cors_allows_localhost_and_exposes_epd_headers(tmp_path: Path):
     emu = client.get("/emulator")
     assert 'id="baseUrlInput"' in emu.text
     assert "apiUrl(" in emu.text
+
+
+def test_rotary_encoder_cursor_highlights_home_settings_and_quiz_options(tmp_path: Path):
+    client, headers = _make_client(tmp_path)
+    h0 = client.get("/api/v1/screen/home?orientation=portrait&cursor=0", headers=headers)
+    h4 = client.get("/api/v1/screen/home?orientation=portrait&cursor=4", headers=headers)
+    assert h0.status_code == 200 and h4.status_code == 200
+    assert len(h0.content) == 48000 and len(h4.content) == 48000
+    assert h0.content != h4.content
+
+    qz = client.post("/api/v1/quiz/generate", json={"count": 4}, headers=headers).json()
+    q0 = client.get(f"/api/v1/screen/quiz_q?quiz_id={qz['quiz_id']}&page=0&cursor=0", headers=headers)
+    q2 = client.get(f"/api/v1/screen/quiz_q?quiz_id={qz['quiz_id']}&page=0&cursor=2", headers=headers)
+    assert q0.status_code == 200 and q2.status_code == 200
+    assert q0.content != q2.content

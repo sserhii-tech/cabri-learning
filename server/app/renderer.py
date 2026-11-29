@@ -152,13 +152,17 @@ class EinkRenderer:
         online: bool = True,
         battery_pct: int = 100,
         profile_label: str = "",
+        cursor: int | None = None,
     ) -> Image.Image:
         """Render the Home screen with study progress, EHLE strip, and weak spots."""
         img, draw, w, h = self._canvas(orientation)
         badge = f"{'ONLINE' if online else 'OFFLINE'} {battery_pct}%"
-        title = f"CABRI G2 ? {profile_label[:12].upper()}" if profile_label else "CABRI G2 COACH"
+        title = f"CABRI G2 • {profile_label[:12].upper()}" if profile_label else "CABRI G2 COACH"
         y = self._draw_header(draw, w, title, badge)
-        cw, cy_max = self._draw_softkeys(draw, w, h, orientation, ["Lesson", "Quiz", "EHLE ATIS", "Kneeboard"])
+        sk_active = cursor if cursor in (0, 1, 2, 3) else None
+        cw, cy_max = self._draw_softkeys(
+            draw, w, h, orientation, ["Lesson", "Quiz", "EHLE ATIS", "Kneeboard"], active_idx=sk_active
+        )
 
         # Status card
         draw.rounded_rectangle([14, y + 8, cw - 14, y + 132], radius=8, outline=0, width=2)
@@ -191,7 +195,11 @@ class EinkRenderer:
             y3 = self._draw_wrapped(draw, f"- {spot}", 22, y3, cw - 40, cy_max - 26, self.f_sm, 22)
             y3 += 6
 
-        draw.text((18, cy_max - 24), "Hold PTT: Voice | Press Knob: Settings | 2x HOME: Rotate", fill=0, font=self.f_xs)
+        set_sel = cursor == 4
+        pill_x0, pill_y0, pill_x1, pill_y1 = cw - 118, cy_max - 30, cw - 14, cy_max - 4
+        draw.rounded_rectangle([pill_x0, pill_y0, pill_x1, pill_y1], radius=5, fill=(0 if set_sel else 255), outline=0, width=2)
+        draw.text((pill_x0 + 12, pill_y0 + 4), "Settings", fill=(255 if set_sel else 0), font=self.f_b_sm)
+        draw.text((18, cy_max - 24), "Knob: Navigate | PTT: Voice | 2x HOME: Flip", fill=0, font=self.f_xs)
         return img
 
     def render_lesson_page(self, lesson: LessonData, page_idx: int, orientation: Orientation = "portrait") -> Image.Image:
@@ -251,6 +259,7 @@ class EinkRenderer:
         q_idx: int,
         chosen_opt: str,
         orientation: Orientation = "portrait",
+        cursor: int | None = None,
     ) -> Image.Image:
         """Render immediate quiz answer feedback and explanation."""
         img, draw, w, h = self._canvas(orientation)
@@ -258,7 +267,9 @@ class EinkRenderer:
         is_correct = chosen_opt == q.correct
         verdict = "CORRECT" if is_correct else f"INCORRECT (ANS: {q.correct})"
         y = self._draw_header(draw, w, verdict, f"Q {q_idx + 1}/{len(quiz.questions)}")
-        cw, cy_max = self._draw_softkeys(draw, w, h, orientation, ["Next Q", "Listen", "WeakSpot", "Home"])
+        cw, cy_max = self._draw_softkeys(
+            draw, w, h, orientation, ["Next Q", "Listen", "WeakSpot", "Home"], active_idx=cursor
+        )
 
         draw.rounded_rectangle([16, y + 10, cw - 16, y + 84], radius=6, fill=(240 if is_correct else 0), outline=0, width=2)
         fg = 0 if is_correct else 255
@@ -283,13 +294,17 @@ class EinkRenderer:
         self._draw_wrapped(draw, page_text, 18, y + 12, cw - 36, cy_max - 12, self.f_md, 26)
         return img
 
-    def render_ehle_atis(self, weather: EhleWeather, orientation: Orientation = "landscape") -> Image.Image:
+    def render_ehle_atis(
+        self, weather: EhleWeather, orientation: Orientation = "landscape", cursor: int | None = None
+    ) -> Image.Image:
         """Render the live/cached EHLE weather and ATIS frequency card."""
         img, draw, w, h = self._canvas(orientation)
         tag = f"CACHED {weather.observed_utc}" if weather.cached else weather.observed_utc
         header_title = "EHLE WEATHER & ATIS" if orientation == "portrait" else "EHLE LIVE WEATHER & ATIS"
         y = self._draw_header(draw, w, header_title, tag)
-        cw, cy_max = self._draw_softkeys(draw, w, h, orientation, ["Play ATIS", "Refresh", "Circuit", "Home"])
+        cw, cy_max = self._draw_softkeys(
+            draw, w, h, orientation, ["Play ATIS", "Refresh", "Circuit", "Home"], active_idx=cursor
+        )
 
         if orientation == "portrait":
             draw.rounded_rectangle([14, y + 8, cw - 14, y + 118], radius=8, fill=0)
@@ -345,12 +360,15 @@ class EinkRenderer:
         self,
         weather: EhleWeather | None = None,
         orientation: Orientation = "landscape",
+        cursor: int | None = None,
     ) -> Image.Image:
         """Render the EHLE RWY 05/23 south-side helicopter circuit diagram."""
         img, draw, w, h = self._canvas(orientation)
         rwy_label = f"RWY {weather.active_rwy} {weather.circuit_dir}" if weather else "OFFLINE MAP"
         y = self._draw_header(draw, w, "EHLE HELICOPTER CIRCUIT (SOUTH)", rwy_label)
-        cw, cy_max = self._draw_softkeys(draw, w, h, orientation, ["Limits", "Flows", "ATIS", "Home"])
+        cw, cy_max = self._draw_softkeys(
+            draw, w, h, orientation, ["Limits", "Flows", "ATIS", "Home"], active_idx=cursor
+        )
 
         # Runway 05/23 oriented SW -> NE across upper-middle of diagram
         cx, cy = cw // 2, y + 115
@@ -401,11 +419,15 @@ class EinkRenderer:
         draw.text((24, fy + 34), "Hover 3 ft AGL  |  Ground Effect <= 24 ft (7.2 m)  |  Taxi 3-5 kt", fill=0, font=self.f_xs)
         return img
 
-    def render_cabri_limits(self, orientation: Orientation = "landscape") -> Image.Image:
+    def render_cabri_limits(
+        self, orientation: Orientation = "landscape", cursor: int | None = None
+    ) -> Image.Image:
         """Render the Guimbal Cabri G2 key operational limits table."""
         img, draw, w, h = self._canvas(orientation)
         y = self._draw_header(draw, w, "GUIMBAL CABRI G2 — KEY LIMITS", "OFFLINE")
-        cw, cy_max = self._draw_softkeys(draw, w, h, orientation, ["EHLE Map", "Flows", "WeakSpots", "Home"])
+        cw, cy_max = self._draw_softkeys(
+            draw, w, h, orientation, ["EHLE Map", "Flows", "WeakSpots", "Home"], active_idx=cursor
+        )
 
         rows = [
             ("Main Rotor", "Clockwise (above) -> Coll UP = RIGHT pedal, DOWN = LEFT"),
@@ -429,11 +451,15 @@ class EinkRenderer:
             row_y += 34
         return img
 
-    def render_cabri_flows(self, orientation: Orientation = "portrait") -> Image.Image:
+    def render_cabri_flows(
+        self, orientation: Orientation = "portrait", cursor: int | None = None
+    ) -> Image.Image:
         """Render the Cabri G2 critical emergency and approach flows card."""
         img, draw, w, h = self._canvas(orientation)
         y = self._draw_header(draw, w, "CABRI G2 — CRITICAL FLOWS", "OFFLINE")
-        cw, cy_max = self._draw_softkeys(draw, w, h, orientation, ["EHLE Map", "Limits", "WeakSpots", "Home"])
+        cw, cy_max = self._draw_softkeys(
+            draw, w, h, orientation, ["EHLE Map", "Limits", "WeakSpots", "Home"], active_idx=cursor
+        )
         flows = (
             "## HOVER ENGINE FAILURE\n"
             "- DO NOT lower collective.\n"
@@ -450,11 +476,15 @@ class EinkRenderer:
         self._draw_wrapped(draw, flows, 18, y + 10, cw - 36, cy_max - 10, self.f_sm, 23)
         return img
 
-    def render_weak_spots(self, progress: ProgressLog, orientation: Orientation = "portrait") -> Image.Image:
+    def render_weak_spots(
+        self, progress: ProgressLog, orientation: Orientation = "portrait", cursor: int | None = None
+    ) -> Image.Image:
         """Render the logged weak-spots drill list."""
         img, draw, w, h = self._canvas(orientation)
         y = self._draw_header(draw, w, "WEAK SPOTS TO DRILL", f"{len(progress.weak_spots_to_drill)} ITEMS")
-        cw, cy_max = self._draw_softkeys(draw, w, h, orientation, ["Quiz 10Q", "EHLE Map", "Limits", "Home"])
+        cw, cy_max = self._draw_softkeys(
+            draw, w, h, orientation, ["Quiz 10Q", "EHLE Map", "Limits", "Home"], active_idx=cursor
+        )
         cur_y = y + 14
         for idx, spot in enumerate(progress.weak_spots_to_drill or ["All clear!"], start=1):
             cur_y = self._draw_wrapped(draw, f"{idx}. {spot}", 18, cur_y, cw - 36, cy_max - 12, self.f_md, 25)
@@ -498,11 +528,14 @@ class EinkRenderer:
         wifi_ssid: str = "",
         sound_enabled: bool = True,
         orientation: Orientation = "portrait",
+        cursor: int | None = None,
     ) -> Image.Image:
         """Render the on-device e-ink Settings & Pilot Profile screen."""
         img, draw, w, h = self._canvas(orientation)
         y = self._draw_header(draw, w, "DEVICE SETTINGS", active_profile.id.upper()[:10])
-        cw, cy_max = self._draw_softkeys(draw, w, h, orientation, ["Next Prof", "Sound", "WiFi AP", "Home"])
+        cw, cy_max = self._draw_softkeys(
+            draw, w, h, orientation, ["Next Prof", "Sound", "WiFi AP", "Home"], active_idx=cursor
+        )
 
         card_h = 114 if orientation == "portrait" else 96
         draw.rounded_rectangle([14, y + 8, cw - 14, y + 8 + card_h], radius=8, outline=0, width=2)
