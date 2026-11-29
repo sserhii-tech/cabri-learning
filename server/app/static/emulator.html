@@ -461,19 +461,43 @@ async function syncOfflinePack() {
   log(`Offline bundle v${man.version} synced (${man.assets.length} assets).`);
 }
 
+let playbackCtx = null;
+let currentAudioSource = null;
+let audioPlaybackSeq = 0;
+
+function stopPcmAudio() {
+  audioPlaybackSeq++;
+  if (currentAudioSource) {
+    try { currentAudioSource.stop(); } catch {}
+    try { currentAudioSource.disconnect(); } catch {}
+    currentAudioSource = null;
+  }
+}
+
 async function playPcmAudio(audioId) {
+  stopPcmAudio();
   if (!state.soundEnabled) { log("Audio muted in Settings."); return; }
   if (!audioId) { log("No audio clip available for this screen."); return; }
+  const mySeq = audioPlaybackSeq;
   const resp = await fetch(apiUrl(`/api/v1/audio/${audioId}`), { headers: authHeaders() });
+  if (mySeq !== audioPlaybackSeq) return;
   if (!resp.ok) { log("Audio fetch failed"); return; }
   const raw = new Int16Array(await resp.arrayBuffer());
-  const actx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
-  const buf = actx.createBuffer(1, raw.length, 16000);
+  if (mySeq !== audioPlaybackSeq) return;
+  if (!playbackCtx) {
+    playbackCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  }
+  if (playbackCtx.state === "suspended") {
+    await playbackCtx.resume();
+  }
+  const buf = playbackCtx.createBuffer(1, raw.length, 16000);
   const ch = buf.getChannelData(0);
   for (let i = 0; i < raw.length; i++) ch[i] = raw[i] / 32768;
-  const src = actx.createBufferSource();
+  const src = playbackCtx.createBufferSource();
   src.buffer = buf;
-  src.connect(actx.destination);
+  src.connect(playbackCtx.destination);
+  src.onended = () => { if (currentAudioSource === src) currentAudioSource = null; };
+  currentAudioSource = src;
   src.start();
   log(`Playing 16kHz PCM audio (${(raw.length / 16000).toFixed(1)}s)`);
 }
@@ -509,7 +533,7 @@ async function handleSoftkey(idx) {
       const next = state.profiles[(cur + 1) % state.profiles.length];
       await selectProfile(next.id);
     }
-    if (idx === 1) { state.soundEnabled = !state.soundEnabled; await fetchScreen("settings"); }
+    if (idx === 1) { state.soundEnabled = !state.soundEnabled; if (!state.soundEnabled) stopPcmAudio(); await fetchScreen("settings"); }
     if (idx === 2) openSettingsModal();
     if (idx === 3) { state.orientation = "portrait"; await fetchScreen("home"); }
   } else if (state.screen === "lesson") {
@@ -548,7 +572,10 @@ async function handleSoftkey(idx) {
     if (idx === 3) { state.orientation = "portrait"; await fetchScreen("home"); }
   } else if (state.screen === "ehle_atis") {
     if (idx === 0 && !state.offline) {
+      stopPcmAudio();
+      const mySeq = audioPlaybackSeq;
       const data = await (await fetch(apiUrl("/api/v1/ehle/atis?include_audio=true"), { headers: authHeaders() })).json();
+      if (mySeq !== audioPlaybackSeq) return;
       await playPcmAudio(data.audio_id);
     }
     if (idx === 1 && !state.offline) { await fetch(apiUrl("/api/v1/ehle/atis?force_refresh=true"), { headers: authHeaders() }); await fetchScreen("ehle_atis"); }
@@ -697,6 +724,7 @@ document.getElementById("createProfileBtn").addEventListener("click", async () =
 // Real browser mic -> 16kHz mono WAV PTT upload
 let mediaRec = null, chunks = [], pttKeyed = false;
 async function startPtt() {
+  stopPcmAudio();
   if (state.offline) { log("Wi-Fi required for live PTT coach."); return; }
   pttKeyed = true;
   pttBtn.classList.add("recording");
