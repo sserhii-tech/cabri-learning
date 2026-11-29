@@ -1,0 +1,11 @@
+services:
+  cabri-bridge:
+    build: .
+    container_name: cabri-bridge
+    restart: unless-stopped
+    ports:
+      - "8742:8742"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/data
