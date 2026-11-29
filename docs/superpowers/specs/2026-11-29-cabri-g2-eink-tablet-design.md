@@ -24,7 +24,7 @@ Build a dedicated, gift-ready e-ink flight-training kneeboard and desk companion
 ```
 ┌──────────────────────────────────────┐   LAN HTTP (Bearer)   ┌──────────────────────────────────────┐
 │  Cabri G2 E-Ink Tablet (ESP32-S3)    │◄─────────────────────►│  Synology Docker: cabri-bridge       │
-│  FireBeetle 2 S3 (16MB / 8MB PSRAM)  │                       │  Python 3.12 + FastAPI + Pillow/SVG  │
+│  FireBeetle 2 S3 (16MB / 8MB PSRAM)  │                       │  Python 3.12 + FastAPI + Pillow      │
 ├──────────────────────────────────────┤                       ├──────────────────────────────────────┤
 │ • Waveshare 7.5" V2 B&W (800×480)    │                       │ • Upstream sync: yaroslawaalice-W/   │
 │   0.4s partial / 1.5s fast / 4s full │                       │   cabri-g2-coach (data.js + progress)│
@@ -41,7 +41,7 @@ Build a dedicated, gift-ready e-ink flight-training kneeboard and desk companion
 ### Responsibility Split
 | Layer | Responsibilities | Deliberately Excluded |
 | :--- | :--- | :--- |
-| **Synology Docker (`server/`)** | Gemini API calls (text + audio + TTS), GitHub `progress_log.json` merge/sync, upstream `data.js` sync, live EHLE METAR/TAF + ATIS synthesis, Pillow/CairoSVG bitmap rendering, Offline Bundle packing. | No direct hardware GPIO, no heavy headless browser (Chromium). |
+| **Synology Docker (`server/`)** | Gemini API calls (text + audio + TTS), GitHub `progress_log.json` merge/sync, upstream `data.js` sync, live EHLE METAR/TAF + ATIS synthesis, Pillow bitmap rendering & diagrams, Offline Bundle packing. | No direct hardware GPIO, no heavy headless browser (Chromium) or native Cairo DLLs. |
 | **ESP32-S3 Firmware (`firmware/`)** | SPI e-paper rendering (partial/fast/full + anti-ghosting), PCF8574 + EC11 input handling, I2S WAV recording into PSRAM, raw PCM playback, LittleFS offline bundle & quiz-result queue, deep sleep & battery protection, Wi-Fi captive portal. | No Gemini/GitHub secrets on device, no complex HTML/Markdown layout engine, no MP3 decoder (uses raw 16 kHz PCM). |
 | **3D Enclosure & Dock (`enclosure/`)** | 2-piece protective clamshell (front bezel + back shell with Cabri G2 motif), keycaps (including red PTT), and weighted dual-orientation desk/MSFS dock with magnetic USB-C channel. | No fragile custom pogo-pin PCBs. |
 
@@ -179,11 +179,11 @@ PORT=8742
    - Headwind / Crosswind components + warning badge if gusts exceed **25 kt** or Cabri **35 kt** max hover wind.
    - Density Altitude from field elevation (`-13 ft`), QNH, and OAT.
    - Spoken ATIS script (realistic EASA/Dutch Lelystad format) synthesized on demand to 16 kHz PCM.
-5. `renderer.py` — Renders all screens using **Pillow + CairoSVG** to exact `800×480` (Landscape) or `480×800` (Portrait, rotated internally to panel's `800×480` buffer) packed bitmaps:
+5. `renderer.py` — Renders all screens and diagrams using pure **Pillow** (zero native Cairo/Chromium deps, razor-sharp pixel-aligned e-ink lines on Windows & Synology Docker) to exact `800×480` (Landscape) or `480×800` (Portrait, rotated internally to panel's `800×480` buffer) packed bitmaps:
    - **1-bit packed (`48,000` bytes):** Fast/partial refresh for menus, lessons, quizzes, PTT replies.
    - **2-bit 4-gray packed (`96,000` bytes):** High-contrast static diagrams (EHLE circuit map, Desk Idle dashboard).
    - Every screen draws aligned softkey boxes along the hardware button edge matching the active orientation.
-   - Includes a **preview CLI / web endpoint (`/debug/preview/{screen}`)** returning standard PNGs so every screen can be visually verified on a PC before hardware arrives.
+   - Includes a **preview endpoint (`/debug/preview/{screen}`)** returning standard PNGs **and an interactive Browser Hardware Emulator (`/emulator`)** that decodes the exact packed `.epd` binary frames, simulates `S1–S4`, `HOME` (including 90° Portrait ↔ Landscape flip), `EC11` rotation/press, glowing `DFR0991` RGB PTT button (with live PC mic WAV capture & speaker 16 kHz PCM playback), simulated e-ink refresh cadence, and an `Online / Offline` flight-bag toggle before physical hardware arrives.
 6. `offline_packer.py` — Builds a versioned manifest (`/api/v1/offline/manifest`) containing SHA-256 hashes of:
    - Static SVG-rendered diagrams: `ehle_circuit.epd` (Landscape), `cabri_limits.epd` (Landscape), `cabri_flows.epd` (Portrait).
    - Dynamic study snapshots: `weak_spots.epd`, `lesson_pages[0..N].epd`, `idle_dashboard.epd`.
