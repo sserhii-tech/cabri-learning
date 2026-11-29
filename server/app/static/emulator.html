@@ -34,7 +34,9 @@
     .device.landscape .aux { flex-direction:column; }
     .ptt { width:58px; height:58px; border-radius:12px; border:3px solid #555; font-weight:800; cursor:pointer; background:#1c3b29; color:#fff; box-shadow:0 0 12px #22c55e88; }
     .ptt.recording { background:#b91c1c; box-shadow:0 0 18px #ef4444; }
-    .ptt.thinking { background:#0e7490; box-shadow:0 0 18px #22d3ee; }
+    .ptt.thinking { background:#0e7490; animation: pulseCyan 1.1s ease-in-out infinite; }
+    @keyframes pulseCyan { 0%,100%{box-shadow:0 0 8px #22d3ee88; opacity:.85;} 50%{box-shadow:0 0 24px #22d3ee; opacity:1;} }
+    .bezel.busy .btn, .bezel.busy .encoder button { opacity:.45; pointer-events:none; }
     .encoder { display:flex; gap:4px; align-items:center; background:#181c22; padding:6px; border-radius:999px; border:2px solid #4d5665; }
     .encoder button { width:34px; height:34px; border-radius:50%; border:none; background:#323944; color:#fff; font-weight:700; cursor:pointer; }
     .log { width:820px; max-width:96vw; background:#0d1117; border:1px solid #30363d; border-radius:8px; padding:10px; font-family:monospace; font-size:12px; height:120px; overflow:auto; color:#8b949e; }
@@ -197,6 +199,7 @@ const state = {
   replyId: "",
   audioId: "",
   rtMode: false,
+  busy: false,
   soundEnabled: true,
   offline: false,
   offlineCache: {},
@@ -233,6 +236,56 @@ function authHeaders() {
   const h = { Authorization: "Bearer " + tokenInput.value.trim() };
   if (state.activeProfileId) h["X-Profile-Id"] = state.activeProfileId;
   return h;
+}
+
+const bezelEl = document.querySelector(".bezel");
+
+function drawEinkLoadingBanner(label) {
+  // Simulates a 0.4s Waveshare partial-refresh status toast on the e-ink screen
+  const w = canvas.width, h = canvas.height;
+  const boxW = Math.min(w - 48, 420);
+  const boxH = 54;
+  const x = Math.floor((w - boxW) / 2);
+  const y = Math.floor((h - boxH) / 2);
+  ctx.save();
+  ctx.fillStyle = "#121212";
+  ctx.fillRect(x, y, boxW, boxH);
+  ctx.strokeStyle = "#ecebe4";
+  ctx.lineWidth = 3;
+  ctx.strokeRect(x + 3, y + 3, boxW - 6, boxH - 6);
+  ctx.fillStyle = "#ecebe4";
+  ctx.font = "bold 17px monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label.toUpperCase(), w / 2, y + boxH / 2);
+  ctx.restore();
+}
+
+let renderedDuringBusy = false;
+
+async function withBusy(label, fn) {
+  if (state.busy) {
+    log(`Ignored press while busy (${label})`);
+    return;
+  }
+  state.busy = true;
+  renderedDuringBusy = false;
+  const savedFrame = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  bezelEl.classList.add("busy");
+  pttBtn.classList.add("thinking");
+  drawEinkLoadingBanner(label);
+  try {
+    return await fn();
+  } catch (err) {
+    log(`Error during '${label}': ${err.message}`);
+  } finally {
+    if (!renderedDuringBusy) {
+      ctx.putImageData(savedFrame, 0, 0);
+    }
+    state.busy = false;
+    bezelEl.classList.remove("busy");
+    pttBtn.classList.remove("thinking");
+  }
 }
 
 function openSettingsModal() {
@@ -286,6 +339,7 @@ function renderPackedEpd(bytes, pixelFormat, targetOrientation) {
     }
   }
   ctx.putImageData(imgData, 0, 0);
+  renderedDuringBusy = true;
   if (document.getElementById("simFlash").checked) {
     canvas.classList.remove("flash");
     void canvas.offsetWidth;
@@ -509,7 +563,7 @@ async function startQuiz(count = 10) {
     state.quizMeta = state.offlineCache["quiz_0.json"];
     return fetchScreen("quiz_q");
   }
-  log(`Generating ${count}Q quiz...`);
+  drawEinkLoadingBanner(`Generating ${count}Q Quiz...`); log(`Generating ${count}Q quiz...`);
   const resp = await fetch(apiUrl("/api/v1/quiz/generate"), {
     method: "POST",
     headers: { ...authHeaders(), "Content-Type": "application/json" },
@@ -523,7 +577,7 @@ async function startQuiz(count = 10) {
 
 async function handleSoftkey(idx) {
   if (state.screen === "home") {
-    if (idx === 0) { state.orientation = "portrait"; state.page = 0; if (!state.offline) await fetch(apiUrl("/api/v1/lesson/prepare"), { method:"POST", headers:{...authHeaders(),"Content-Type":"application/json"}, body:"{}" }); await fetchScreen("lesson"); }
+    if (idx === 0) { state.orientation = "portrait"; state.page = 0; if (!state.offline) drawEinkLoadingBanner("Preparing Lesson..."); await fetch(apiUrl("/api/v1/lesson/prepare"), { method:"POST", headers:{...authHeaders(),"Content-Type":"application/json"}, body:"{}" }); await fetchScreen("lesson"); }
     if (idx === 1) await startQuiz(10);
     if (idx === 2) { state.orientation = "landscape"; await fetchScreen("ehle_atis"); }
     if (idx === 3) { state.orientation = "landscape"; await fetchScreen("ehle_circuit"); }
@@ -573,6 +627,7 @@ async function handleSoftkey(idx) {
   } else if (state.screen === "ehle_atis") {
     if (idx === 0 && !state.offline) {
       stopPcmAudio();
+      drawEinkLoadingBanner("Synthesizing ATIS...");
       const mySeq = audioPlaybackSeq;
       const data = await (await fetch(apiUrl("/api/v1/ehle/atis?include_audio=true"), { headers: authHeaders() })).json();
       if (mySeq !== audioPlaybackSeq) return;
@@ -613,7 +668,7 @@ async function handleSoftkey(idx) {
 }
 
 document.querySelectorAll(".btn[data-sk]").forEach(btn => {
-  btn.addEventListener("click", () => handleSoftkey(parseInt(btn.dataset.sk, 10)));
+  btn.addEventListener("click", () => withBusy("Loading...", () => handleSoftkey(parseInt(btn.dataset.sk, 10))));
 });
 
 let homePressTimer = null;
@@ -647,7 +702,7 @@ document.getElementById("closeSettingsBtn").addEventListener("click", closeSetti
 document.getElementById("einkSettingsBtn").addEventListener("click", () => { state.orientation = "portrait"; fetchScreen("settings"); });
 document.getElementById("flipBtn").addEventListener("click", () => { state.orientation = state.orientation === "portrait" ? "landscape" : "portrait"; fetchScreen(state.screen); });
 document.getElementById("idleBtn").addEventListener("click", () => { state.orientation = "landscape"; fetchScreen("idle"); });
-document.getElementById("syncOfflineBtn").addEventListener("click", syncOfflinePack);
+document.getElementById("syncOfflineBtn").addEventListener("click", () => withBusy("Syncing Offline Pack...", syncOfflinePack));
 document.getElementById("offlineToggle").addEventListener("change", (e) => { state.offline = e.target.checked; log(`Mode: ${state.offline ? "OFFLINE" : "ONLINE"}`); fetchScreen(state.screen); });
 document.getElementById("encCW").addEventListener("click", () => { if (state.page + 1 < state.totalPages) { state.page++; fetchScreen(state.screen); } });
 document.getElementById("encCCW").addEventListener("click", () => { if (state.page > 0) { state.page--; fetchScreen(state.screen); } });
@@ -725,6 +780,7 @@ document.getElementById("createProfileBtn").addEventListener("click", async () =
 let mediaRec = null, chunks = [], pttKeyed = false;
 async function startPtt() {
   stopPcmAudio();
+  if (state.busy) { log("Wait for current action to finish before keying PTT."); return; }
   if (state.offline) { log("Wi-Fi required for live PTT coach."); return; }
   pttKeyed = true;
   pttBtn.classList.add("recording");
@@ -747,7 +803,10 @@ async function stopPtt() {
   pttKeyed = false;
   if (!pttBtn.classList.contains("recording")) return;
   pttBtn.classList.remove("recording");
+  state.busy = true;
+  bezelEl.classList.add("busy");
   pttBtn.classList.add("thinking");
+  drawEinkLoadingBanner(state.rtMode ? "Tower Responding..." : "Coach Thinking...");
   try {
     let wavBytes = new Uint8Array([82,73,70,70,36,0,0,0,87,65,86,69,102,109,116,32,16,0,0,0,1,0,1,0,128,62,0,0,0,125,0,0,2,0,16,0,100,97,116,97,0,0,0,0]);
     if (mediaRec && mediaRec.state !== "inactive") {
@@ -793,6 +852,8 @@ async function stopPtt() {
     await fetchScreen("ptt");
     await playPcmAudio(data.audio_id);
   } finally {
+    state.busy = false;
+    bezelEl.classList.remove("busy");
     pttBtn.classList.remove("thinking");
   }
 }

@@ -252,9 +252,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         wx = await weather_svc.get_weather(force_refresh=force_refresh)
         audio_id = ""
         if include_audio:
-            pcm = await gemini.synthesize_pcm16(wx.atis_script)
             audio_id = f"atis_{wx.observed_utc}"
-            state["audio_clips"][audio_id] = pcm
+            if force_refresh or audio_id not in state["audio_clips"]:
+                state["audio_clips"][audio_id] = await gemini.synthesize_pcm16(wx.atis_script)
         return {**wx.model_dump(), "audio_id": audio_id}
 
     @app.get("/api/v1/audio/{audio_id}", dependencies=[Depends(require_token)])

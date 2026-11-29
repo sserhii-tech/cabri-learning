@@ -177,6 +177,9 @@ def test_all_screens_error_paths_and_emulator_injection(tmp_path: Path):
     assert "Rotate 90°" in emu.text
     assert 'resp.headers.get("X-Orientation")' in emu.text
     assert "pttKeyed" in emu.text
+    assert "withBusy(" in emu.text
+    assert "drawEinkLoadingBanner(" in emu.text
+    assert "stopPcmAudio(" in emu.text
 
 
 def test_idle_screen_forces_landscape_orientation_header_and_frame(tmp_path: Path):
