@@ -524,6 +524,50 @@ let playbackCtx = null;
 let currentAudioSource = null;
 let audioPlaybackSeq = 0;
 
+function getAudioCtx() {
+  if (!playbackCtx) {
+    playbackCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  }
+  if (playbackCtx.state === "suspended") {
+    playbackCtx.resume().catch(() => {});
+  }
+  return playbackCtx;
+}
+
+const CHIME_SEQUENCES = {
+  tick:      [[1200, 0.018, 0.06, "triangle"]],
+  select:    [[880,  0.035, 0.08, "sine"]],
+  correct:   [[660,  0.075, 0.11, "sine"], [990, 0.120, 0.11, "sine"]],
+  incorrect: [[330,  0.095, 0.11, "triangle"], [240, 0.140, 0.11, "triangle"]],
+  ptt_on:    [[1050, 0.045, 0.09, "sine"]],
+  ptt_off:   [[780,  0.045, 0.08, "sine"]],
+  complete:  [[523,  0.070, 0.10, "sine"], [659, 0.070, 0.10, "sine"], [784, 0.130, 0.11, "sine"]],
+};
+
+function playChime(kind) {
+  if (!state.soundEnabled) return;
+  const seq = CHIME_SEQUENCES[kind];
+  if (!seq) return;
+  try {
+    const actx = getAudioCtx();
+    let t = actx.currentTime + 0.005;
+    for (const [freq, dur, vol, wave] of seq) {
+      const osc = actx.createOscillator();
+      const gain = actx.createGain();
+      osc.type = wave;
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.exponentialRampToValueAtTime(vol, t + 0.005);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      osc.connect(gain);
+      gain.connect(actx.destination);
+      osc.start(t);
+      osc.stop(t + dur + 0.01);
+      t += dur + 0.025;
+    }
+  } catch {}
+}
+
 function stopPcmAudio() {
   audioPlaybackSeq++;
   if (currentAudioSource) {
@@ -602,7 +646,7 @@ async function handleSoftkey(idx) {
     if (idx === 3 && !state.offline) {
       const h = await (await fetch(apiUrl("/api/v1/health"), { headers: authHeaders() })).json();
       await fetch(apiUrl("/api/v1/lesson/complete"), { method:"POST", headers:{...authHeaders(),"Content-Type":"application/json"}, body: JSON.stringify({ day: h.next_day }) });
-      log(`Marked Day ${h.next_day} complete for ${state.activeProfileId}!`);
+      playChime("complete"); log(`Marked Day ${h.next_day} complete for ${state.activeProfileId}!`);
       await loadProfiles();
       state.orientation = "portrait";
       await fetchScreen("home");
@@ -612,8 +656,8 @@ async function handleSoftkey(idx) {
     state.chosen = letter;
     const q = state.quizMeta?.questions?.[state.page];
     if (q) {
-      if (letter === q.correct) state.quizCorrectCount++;
-      else state.quizMissed.push(q.concept);
+      if (letter === q.correct) { state.quizCorrectCount++; playChime("correct"); }
+      else { state.quizMissed.push(q.concept); playChime("incorrect"); }
     }
     await fetchScreen("quiz_e");
   } else if (state.screen === "quiz_e") {
@@ -624,6 +668,7 @@ async function handleSoftkey(idx) {
         const payload = { topic: state.quizMeta.topic, score: `${state.quizCorrectCount}/${total}`, missed_concepts: state.quizMissed };
         if (state.offline) { state.pendingSync.push(payload); log(`Queued offline quiz score: ${payload.score}`); }
         else { await fetch(apiUrl("/api/v1/quiz/submit"), { method:"POST", headers:{...authHeaders(),"Content-Type":"application/json"}, body: JSON.stringify(payload) }); log(`Submitted quiz score: ${payload.score}`); }
+        playChime("complete");
         state.orientation = "portrait"; await fetchScreen("home");
       }
     }
@@ -687,7 +732,7 @@ async function handleSoftkey(idx) {
 }
 
 document.querySelectorAll(".btn[data-sk]").forEach(btn => {
-  btn.addEventListener("click", () => withBusy("Loading...", () => handleSoftkey(parseInt(btn.dataset.sk, 10))));
+  btn.addEventListener("click", () => { if (!state.busy && state.screen !== "quiz_q") playChime("select"); withBusy("Loading...", () => handleSoftkey(parseInt(btn.dataset.sk, 10))); });
 });
 
 let homePressTimer = null;
@@ -707,6 +752,7 @@ homeBtn.addEventListener("mouseup", cancelHomeHold);
 homeBtn.addEventListener("mouseleave", cancelHomeHold);
 homeBtn.addEventListener("click", () => {
   if (homeLongPressed) { homeLongPressed = false; return; }
+  playChime("select");
   state.orientation = "portrait";
   state.page = 0;
   fetchScreen("home");
@@ -732,6 +778,7 @@ function encoderMenuSize(screenId) {
 
 function handleEncoderTurn(delta) {
   if (state.busy) return;
+  playChime("tick");
   if (state.screen === "idle") {
     state.orientation = "portrait";
     fetchScreen("home");
@@ -758,6 +805,7 @@ document.querySelector(".encoder").addEventListener("wheel", (e) => {
 }, { passive: false });
 
 document.getElementById("encPush").addEventListener("click", () => {
+  if (!state.busy && state.screen !== "quiz_q") playChime("select");
   withBusy("Loading...", async () => {
     if (state.screen === "idle") {
       state.orientation = "portrait";
@@ -855,6 +903,7 @@ async function startPtt() {
   if (state.busy) { log("Wait for current action to finish before keying PTT."); return; }
   if (state.offline) { log("Wi-Fi required for live PTT coach."); return; }
   pttKeyed = true;
+  playChime("ptt_on");
   pttBtn.classList.add("recording");
   log("PTT keyed — listening...");
   try {
@@ -875,6 +924,7 @@ async function stopPtt() {
   pttKeyed = false;
   if (!pttBtn.classList.contains("recording")) return;
   pttBtn.classList.remove("recording");
+  playChime("ptt_off");
   state.busy = true;
   bezelEl.classList.add("busy");
   pttBtn.classList.add("thinking");

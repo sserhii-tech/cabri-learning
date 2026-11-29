@@ -184,6 +184,7 @@ def test_all_screens_error_paths_and_emulator_injection(tmp_path: Path):
     assert "withBusy(" in emu.text
     assert "drawEinkLoadingBanner(" in emu.text
     assert "stopPcmAudio(" in emu.text
+    assert "playChime(" in emu.text
 
 
 def test_idle_screen_forces_landscape_orientation_header_and_frame(tmp_path: Path):
