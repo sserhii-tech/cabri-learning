@@ -1,7 +1,7 @@
 # Cabri G2 E-Ink Flight Coach Tablet — Design Specification
 
 **Date:** 2026-11-29
-**Status:** Draft — Pending User Review
+**Status:** Hardware Locked — Ready for Implementation Plan
 **Target Repo (Upstream PWA):** `yaroslawaalice-W/cabri-g2-coach`
 **Workspace:** `c:\code\cabri-learning`
 
@@ -29,8 +29,8 @@ Build a dedicated, gift-ready e-ink flight-training kneeboard and desk companion
 │ • Waveshare 7.5" V2 B&W (800×480)    │                       │ • Upstream sync: yaroslawaalice-W/   │
 │   0.4s partial / 1.5s fast / 4s full │                       │   cabri-g2-coach (data.js + progress)│
 │ • Dual-orientation avionics bezel    │                       │ • Gemini API: Lessons, Quizzes,      │
-│   (4× softkeys, EC11, PTT, Home)     │                       │   PTT audio Q&A, RT drills, TTS      │
-│ • INMP441 I2S Mic + MAX98357A Amp    │                       │ • GitHub API: safe pull-merge-push   │
+│   (4× softkeys, EC11, RGB PTT, Home) │                       │   PTT audio Q&A, RT drills, TTS      │
+│ • SPM1423 PDM Mic + MAX98357A Amp    │                       │ • GitHub API: safe pull-merge-push   │
 │ • LittleFS Offline Pack + Sync Queue │                       │   of progress_log.json               │
 │ • Deep sleep (<0.5s RTC button wake) │                       │ • Live EHLE METAR/TAF -> Active RWY, │
 └──────────────────────────────────────┘                       │   wind calc, spoken ATIS synthesis   │
@@ -61,40 +61,39 @@ Build a dedicated, gift-ready e-ink flight-training kneeboard and desk companion
 
 ---
 
-## 4. Hardware Bill of Materials (BOM)
+## 4. Confirmed Hardware Bill of Materials (BOM)
 
-All core electronic parts are selected for availability at **TinyTronics NL** (or equivalent EU suppliers) and straightforward through-hole / breakout soldering.
+Locked to the confirmed **TinyTronics NL** order (+ flat LiPo battery sourced separately from Kiwi Electronics NL).
 
-| Category | Component | Exact Model / Specification | Qty | Est. EUR | Notes |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| Display | 7.5" B&W E-Paper HAT | Waveshare 7.5" E-Paper HAT (B&W, **V2, 800×480**) — `WS-13504` | 1 | €62 | Confirm listing specifies **V2 / 800×480** and includes the Driver HAT. Set HAT resistor switch to `0.47`. |
-| MCU | ESP32-S3 Dev Board | DFRobot **FireBeetle 2 ESP32-S3 (`DFR0975`, N16R8)** | 1 | €14 | Must be **16 MB Flash / 8 MB OPI PSRAM (`N16R8`)**, not 4 MB `N4`. Includes `ETA6003` LiPo charger + JST PH 2.0. |
-| Battery | Flat LiPo Pack | 3.7 V **2500–3000 mAh** flat pouch LiPo (≤ 7 mm thick, JST PH 2.0, built-in PCM protection) | 1 | €12 | **Verify JST PH 2.0 +/- polarity** against FireBeetle silkscreen before first connection! |
-| Mic | I2S MEMS Mic | `INMP441` I2S MEMS Microphone breakout | 1 | €4 | Omnidirectional digital mic; mount facing front bezel pinhole. |
-| Amp | I2S Class-D Amp | DFRobot `MAX98357A` I2S Amplifier (2.5 W) breakout | 1 | €6 | Powered from FireBeetle `VCC` (3.7–5 V); `<1 µA` sleep via `SD_MODE`. |
-| Speaker | Slim Speaker | 8 Ω 1 W–2 W mini flat enclosed speaker (≤ 6 mm thick, e.g., 28×14 mm) | 1 | €3 | Mount behind rear/side acoustic slots. |
-| Expander | I2C GPIO Expander | `PCF8574` I2C 8-bit I/O Expander breakout | 1 | €3 | Consolidates all 6 bezel buttons onto 4 wires + `INT` wake. |
-| Buttons | Tactile Switches | 6×6 mm tactile switches (or low-profile Kailh Choc) | 6 | €3 | `S1/A`, `S2/B`, `S3/C`, `S4/D`, `HOME/BACK`, `PTT`. |
-| Encoder | Rotary Encoder | `EC11` rotary encoder with push switch + low-profile knurled knob | 1 | €3 | Same component used in `eink-thermostat`. |
-| Power / Misc | Passives & Mech | `2× 1 MΩ` resistors, `1× 100 nF` ceramic cap, mini SPDT slide power switch, ~30×90 mm perfboard, M2.5×6 mm screws + M2.5 heat-set inserts, 1 mm EVA foam strip, magnetic USB-C cable | 1 set | €12 | Slide switch provides hard flight-bag power cutoff; magnetic USB-C enables snap-in dock charging. |
-
-**Estimated Total:** **~€122** (excluding 3D-printer filament).
+| Category | Component | Confirmed Model / TinyTronics SKU | Device Qty (Ordered) | Notes |
+| :--- | :--- | :--- | :---: | :--- |
+| Display | 7.5" B&W E-Paper HAT | Waveshare 7.5" E-Ink E-Paper Display (`WS-13504`, SKU `002722`) | 1 (1) | 800×480 B&W V2 with Driver HAT + cable included. Set HAT resistor switch to `0.47`. |
+| MCU | ESP32-S3 Dev Board | DFRobot **FireBeetle 2 ESP32-S3-U** (`DFR0975-U`, SKU `005099`) | 1 (2) | **16 MB Flash / 8 MB OPI PSRAM**, `ETA6003` LiPo charger + JST PH 2.0, external 2.4 GHz u.FL antenna included. Leave OV2640 camera unplugged. |
+| Battery | Flat LiPo Pack | 3.7 V **2500 mAh** flat pouch LiPo (JST PH 2.0, built-in PCM protection — Kiwi Electronics NL) | 1 | **Verify JST PH 2.0 `+/-` polarity** against FireBeetle silkscreen before first connection! |
+| Mic | Digital PDM Mic | **M5Stack PDM Unit (`SPM1423` / `U089`)**, SKU `002997` | 1 (2) | 2-wire digital PDM (`CLK` + `DAT`, powered from `3V3`). Uses ESP32-S3 native I2S0 PDM RX mode. |
+| Amp | I2S Class-D Amp | DFRobot **`MAX98357` I2S Amplifier Module 2.5 W**, SKU `004604` | 1 (2) | Powered from FireBeetle `VCC` (3.7–5 V); `<1 µA` sleep via `SD` pin. |
+| Speaker | Slim Speaker | **Speaker 8 Ω 1 W 40 mm**, SKU `007512` | 1 (2) | ~5 mm thin round speaker; mount behind rear/side acoustic slots. |
+| PTT Switch | Illuminated I2C Button | DFRobot **Gravity RGB LED Push Button Module — I2C (`DFR0991`)**, SKU `005113` | 1 (2) | Shares I2C bus (no extra GPIO). Color status: dim green = ready, red = recording, pulsing cyan = Gemini thinking, off = sleep. |
+| Softkeys | Tactile Switches | **Tactile Pushbutton Momentary 4-pin 6×6×5 mm (`TACT`)**, SKU `000140` | 5 (10) | `S1/A`, `S2/B`, `S3/C`, `S4/D`, `HOME/BACK` mounted on bezel perfboard with 3D-printed keycaps. |
+| Expander | I2C GPIO Expander | **`PCF8574` I2C IO Expander**, SKU `001084` | 1 (1) | Reads the 5 tactile switches over I2C + `INT` pin for `<0.5 s` deep-sleep wake. |
+| Encoder | Rotary Encoder | DFRobot **Fermion `EC11` Rotary Encoder Module**, SKU `006241` | 1 (3) | Scroll pages, menus, volume; push to select / wake from deep sleep. |
+| Prototyping | Perfboard & Misc | Experiment PCB 5×7 cm (SKU `000670`, 10×), `2× 1 MΩ` resistors + `1× 100 nF` cap, mini SPDT slide power switch, M2.5 screws + brass heat-set inserts, 1 mm EVA foam strip, magnetic USB-C cable | 1 set | Slide switch provides hard flight-bag cutoff; magnetic USB-C enables snap-in dock charging. |
 
 ---
 
 ## 5. Electrical & GPIO Pinout Invariants
 
-### FireBeetle 2 ESP32-S3 (`DFR0975`) Pin Allocation
-All **21 used pins** avoid boot strapping pins (`GPIO 0, 3, 45, 46, 47`), internal OPI PSRAM pins (`GPIO 33–37`), and native USB-CDC pins (`GPIO 19, 20`).
+### FireBeetle 2 ESP32-S3-U (`DFR0975-U`) Pin Allocation
+All **20 used pins** avoid boot strapping pins (`GPIO 0, 3, 45, 46, 47`), internal OPI PSRAM pins (`GPIO 33–37`), and native USB-CDC pins (`GPIO 19, 20`), leaving `GPIO 38` and strapping pins completely free.
 
 | Subsystem | Signal | ESP32-S3 GPIO | Direction / Notes |
 | :--- | :--- | :---: | :--- |
-| **I2C Bus (`PCF8574` + future)** | `SDA` | `GPIO 1` | Pull-ups on `PCF8574` breakout |
+| **I2C Bus (`PCF8574` + `DFR0991` RGB PTT)** | `SDA` | `GPIO 1` | Shared bus: `PCF8574` (`0x20`) + `DFR0991` (`0x2A`, verify DIP addr) |
 | | `SCL` | `GPIO 2` | 100–400 kHz |
-| | `INT` | `GPIO 7` | **RTC wake** (`ext1` active-LOW — any button wakes device) |
-| **EC11 Rotary Encoder** | `A` | `GPIO 4` | Quadrature phase A (internal pull-up) |
-| | `B` | `GPIO 5` | Quadrature phase B (internal pull-up) |
-| | `SW` | `GPIO 6` | **RTC wake** (`ext1` active-LOW — knob press wakes device) |
+| | `INT` | `GPIO 7` | **RTC wake** (`ext1` active-LOW — pressing `S1–S4` or `HOME` wakes tablet) |
+| **EC11 Rotary Encoder (Fermion)** | `A` | `GPIO 4` | Quadrature phase A |
+| | `B` | `GPIO 5` | Quadrature phase B |
+| | `SW` | `GPIO 6` | **RTC wake** (`ext1` active-LOW — knob press wakes tablet) |
 | **Battery Monitor** | `VBAT_ADC` | `GPIO 8` | `ADC1_CH7` via `1 MΩ / 1 MΩ` divider + `100 nF` cap from Battery `+` (`TP9`/JST `+`); ~2 µA draw |
 | **Waveshare 7.5" V2 (SPI)** | `CS` | `GPIO 10` | Output |
 | | `DC` | `GPIO 11` | Output |
@@ -103,26 +102,28 @@ All **21 used pins** avoid boot strapping pins (`GPIO 0, 3, 45, 46, 47`), intern
 | | `PWR` | `GPIO 14` | Output (`HIGH` active, `LOW` cuts HAT power in sleep — Rev 2.3+ HAT) |
 | | `MOSI` (`DIN`) | `GPIO 15` | SPI MOSI |
 | | `CLK` | `GPIO 17` | SPI SCK |
-| **`INMP441` I2S Mic (I2S0)** | `SD` | `GPIO 16` | Data in (`L/R` pin wired to `GND` for Left channel) |
-| | `SCK` | `GPIO 18` | Bit clock |
-| | `WS` | `GPIO 38` | Word select |
-| **`MAX98357A` I2S Amp (I2S1)** | `DIN` | `GPIO 9` | Data out |
-| | `SD_MODE` | `GPIO 21` | Output (`HIGH` active, `LOW` `<1 µA` shutdown; also mirrors onboard LED for debug) |
+| **`SPM1423` PDM Mic (I2S0 PDM RX)** | `DAT` | `GPIO 16` | Grove White wire (powered from `3V3`, NOT `5V`) |
+| | `CLK` | `GPIO 18` | Grove Yellow wire |
+| **`MAX98357A` I2S Amp (I2S1 TX)** | `DIN` | `GPIO 9` | Data out |
+| | `SD_MODE` | `GPIO 21` | Output (`HIGH` active, `LOW` `<1 µA` shutdown; mirrors onboard LED for debug) |
 | | `BCLK` | `GPIO 43` | Bit clock (free because logging uses USB-CDC) |
 | | `LRC` | `GPIO 44` | Left/Right clock |
 
-### `PCF8574` Button Mapping (I2C Address `0x20`, Active-LOW)
-- `P0`: `S1` (`A`)
-- `P1`: `S2` (`B`)
-- `P2`: `S3` (`C`)
-- `P3`: `S4` (`D`)
-- `P4`: `HOME / BACK` (short = Back, long ≥ 800 ms = Home, double-press = Flip Portrait ↔ Landscape)
-- `P5`: `PTT` (hold ≥ 200 ms = record audio, release = send)
-- `P6–P7`: Spare
+### `PCF8574` & `DFR0991` Button Mapping
+- **`PCF8574` (`0x20`, Active-LOW, `INT` wired to `GPIO 7`):**
+  - `P0`: `S1` (`A`)
+  - `P1`: `S2` (`B`)
+  - `P2`: `S3` (`C`)
+  - `P3`: `S4` (`D`)
+  - `P4`: `HOME / BACK` (short = Back, long ≥ 800 ms = Home, double-press = Flip Portrait ↔ Landscape)
+  - `P5–P7`: Spare
+- **`DFR0991` RGB Push Button (`0x2A`, polled on I2C while awake):**
+  - `PTT` (hold ≥ 200 ms = record PDM audio, release = send). RGB LED turned completely OFF (`0,0,0`) before entering deep sleep.
+  - *Note:* Deep-sleep wake is triggered by any `S1–S4`, `HOME`, or `EC11` knob press (`GPIO 6 | GPIO 7`).
 
 ### Power Management & Deep Sleep
-- **Active Wi-Fi + Audio:** ~120–250 mA peak -> ~12–18 hours active study on 2800 mAh LiPo.
-- **Deep Sleep:** `PWR (GPIO 14) = LOW`, `SD_MODE (GPIO 21) = LOW`, `INMP441` idle, ESP32-S3 `ext1` wake on `GPIO 6 | GPIO 7` (LOW) -> target `<150 µA` standby -> **weeks** of shelf/kneeboard standby.
+- **Active Wi-Fi + Audio:** ~120–250 mA peak -> ~10–16 hours active study on 2500 mAh LiPo.
+- **Deep Sleep:** `PWR (GPIO 14) = LOW`, `SD_MODE (GPIO 21) = LOW`, `DFR0991` LED OFF, `SPM1423` clock stopped, ESP32-S3 `ext1` wake on `GPIO 6 | GPIO 7` (LOW) -> target `<150–250 µA` standby -> **weeks** of shelf/kneeboard standby.
 - **Inactivity Timer:** Auto-sleeps after **3 minutes** idle (renders Desk Idle Screen before sleeping).
 - **Battery Protection:** Shows `LOW BATT` banner at `<15%` (`3.50 V`), forces safe Desk Idle + indefinite sleep at `<5%` (`3.30 V`) until charged.
 
@@ -140,8 +141,8 @@ All **21 used pins** avoid boot strapping pins (`GPIO 0, 3, 45, 46, 47`), intern
 ### Enclosure Details (`enclosure/`)
 - **2-Piece Clamshell:** Front bezel + Rear shell joined from the rear with **6× M2.5 brass heat-set inserts** (clean screw-free front face).
 - **Glass Protection:** 1.5 mm protective front lip around active area + 1 mm EVA foam backing behind the display glass; internal ribs keep the LiPo pouch separated from the fragile glass backplane.
-- **Acoustics & I/O:** 2 mm front mic pinhole directly over `INMP441` acoustic port; slotted side/rear speaker grille; recessed slide power switch and flush USB-C cutout on the control edge.
-- **Aesthetics:** Matte dark charcoal/black PLA or PETG body, **red filament `PTT` keycap**, recessed elastic kneeboard-strap slots on back, and subtle embossed **Cabri G2 rotor silhouette + `"EHLE • G2"`**.
+- **Acoustics & I/O:** Front mic grille aligned with `SPM1423` PDM mic port; slotted side/rear speaker grille for the 40 mm 8 Ω speaker; recessed slide power switch and flush USB-C cutout on the control edge; internal pocket to stick the 2.4 GHz u.FL antenna away from the e-ink glass & LiPo pouch.
+- **Aesthetics:** Matte dark charcoal/black PLA or PETG body, **translucent/cutout window for the glowing `DFR0991` RGB PTT button**, 3D-printed tactile keycaps for `S1–S4` & `HOME`, recessed elastic kneeboard-strap slots on back, and subtle embossed **Cabri G2 rotor silhouette + `"EHLE • G2"`**.
 - **Weighted Dual-Orientation Dock:** 30° angled stand with a hollow base chamber (weighted with spare hardware/coins), stepped cradle supporting **both Landscape (low-profile under MSFS monitor) and Portrait (reading stand)**, and an integrated clip channel for a **magnetic USB-C cable**.
 
 ---
@@ -208,8 +209,8 @@ Built with **PlatformIO** (`framework = arduino`, `board = dfrobot_firebeetle2_e
 
 #### Firmware Modules
 - `display_driver`: Wraps Waveshare 7.5" V2 SPI (`GxEPD2`). Tracks `partial_refresh_count`; triggers an automatic clean **4.0 s full refresh** every **8 partial updates** to eliminate ghosting. Controls `PWR (GPIO 14)`.
-- `input_manager`: Reads `PCF8574` over I2C on `INT` interrupt + hardware-debounced `EC11` rotary encoder. Emits clean semantic events (`SOFTKEY_1..4`, `ENC_CW`, `ENC_CCW`, `ENC_PRESS`, `HOME_SHORT`, `HOME_LONG`, `HOME_DOUBLE`, `PTT_DOWN`, `PTT_UP`).
-- `audio_engine`: Uses `I2S0` (`INMP441`) to record up to 30 s (`~960 KB`) directly into PSRAM on `PTT_DOWN`, framing a 44-byte WAV header on `PTT_UP`. Uses `I2S1` (`MAX98357A`) to stream 16 kHz PCM chunks from HTTP directly to speaker while asserting `SD_MODE = HIGH`, pulling `LOW` immediately when playback ends.
+- `input_manager`: Reads `PCF8574` (`0x20`) over I2C on `INT` interrupt + polls `DFR0991` RGB PTT button (`0x2A`) + hardware-debounced `EC11` rotary encoder. Drives `DFR0991` RGB status color (green/red/cyan/off) and emits clean semantic events (`SOFTKEY_1..4`, `ENC_CW`, `ENC_CCW`, `ENC_PRESS`, `HOME_SHORT`, `HOME_LONG`, `HOME_DOUBLE`, `PTT_DOWN`, `PTT_UP`).
+- `audio_engine`: Uses `I2S0` in **PDM RX mode** (`SPM1423` on `CLK=18`, `DAT=16`) to record up to 30 s (`~960 KB`, 16 kHz 16-bit mono) directly into PSRAM on `PTT_DOWN`, framing a 44-byte WAV header on `PTT_UP`. Uses `I2S1` (`MAX98357A`) to stream 16 kHz PCM chunks from HTTP directly to speaker while asserting `SD_MODE = HIGH`, pulling `LOW` immediately when playback ends.
 - `storage_sync`: Manages LittleFS `/offline/` cache and `/queue/pending_sync.json` (queuing `quiz_submit` and `lesson_complete` events created offline). On Wi-Fi wake, flushes `pending_sync.json` first, then checks `/api/v1/offline/manifest` in the background to incrementally pull updated offline assets only when hashes change.
 - `wifi_portal`: On first boot or when holding `S1 + HOME` at power-on, opens a temporary Wi-Fi AP (`Cabri-G2-Setup`) with a tiny web form to save Wi-Fi SSID/password, Synology URL, and `DEVICE_TOKEN` to NVS (`Preferences`).
 - `ui_controller`: Lean state machine managing Home, Lesson, Quiz (local 0.4 s partial-refresh selection highlight over `[A]/[B]/[C]/[D]` + pre-rendered explanation card), PTT Voice, EHLE ATIS, Offline Kneeboard, and Desk Idle states.
@@ -241,8 +242,8 @@ Because the project spans three clean subsystems, implementation proceeds in **3
 2. **Phase 2 — Bench Electronics & ESP32-S3 Firmware (`firmware/`)**
    - Incremental breadboard bring-up tests:
      1. Waveshare 7.5" V2 SPI test pattern + 0.4 s partial refresh + `PWR` cutoff verification.
-     2. `PCF8574` 6-button + `EC11` + `ext1` deep-sleep wake test.
-     3. `INMP441` 5 s loopback capture -> `MAX98357A` playback test.
+     2. `PCF8574` 5-button + `DFR0991` RGB PTT + `EC11` + `ext1` deep-sleep wake test.
+     3. `SPM1423` PDM mic 5 s loopback capture -> `MAX98357A` + 40 mm speaker playback test.
      4. Battery ADC calibration + multimeter deep-sleep current check (`<200 µA` target).
    - End-to-end LAN integration against Synology `cabri-bridge` (Lesson, Quiz, PTT Radio Drill, Live EHLE ATIS, Offline Flight-Bag Mode, and verified 2-way sync with her iPhone PWA).
 
