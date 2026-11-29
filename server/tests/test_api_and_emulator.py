@@ -214,3 +214,28 @@ def test_offline_manifest_rebuild_regenerates_lesson_when_day_advances(tmp_path:
     assert man3.status_code == 200
     meta3 = client.get("/api/v1/offline/asset/lesson_meta.json", headers=headers).json()
     assert meta3["day"] == initial_day + 2
+
+
+def test_cors_allows_localhost_and_exposes_epd_headers(tmp_path: Path):
+    client, headers = _make_client(tmp_path)
+    origin = "http://localhost:5173"
+    pre = client.options(
+        "/api/v1/screen/home",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "Authorization",
+        },
+    )
+    assert pre.status_code == 200
+    assert pre.headers["access-control-allow-origin"] == origin
+
+    resp = client.get("/api/v1/screen/home?orientation=portrait", headers={**headers, "Origin": origin})
+    assert resp.status_code == 200
+    exposed = resp.headers.get("access-control-expose-headers", "")
+    for hdr in ("X-Pixel-Format", "X-Orientation", "X-Total-Pages", "X-Audio-Id"):
+        assert hdr in exposed
+
+    emu = client.get("/emulator")
+    assert 'id="baseUrlInput"' in emu.text
+    assert "apiUrl(" in emu.text

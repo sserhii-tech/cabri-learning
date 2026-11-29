@@ -3,6 +3,7 @@ import io
 import uuid
 from pathlib import Path
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response
 from app.config import Settings, get_settings
 from app.ehle_weather import EhleWeatherService
@@ -33,6 +34,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
 
     app = FastAPI(title="Cabri G2 E-Ink Bridge", version="0.1.0")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origin_regex=r"^(https?://(localhost|127\.0\.0\.1)(:\d+)?|null)$",
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
+        expose_headers=["X-Pixel-Format", "X-Orientation", "X-Total-Pages", "X-Audio-Id"],
+    )
     renderer = EinkRenderer()
     upstream = UpstreamSyncService(cfg.github_repo, cfg.data_dir)
     github = GithubSyncService(cfg.github_repo, cfg.github_token, cfg.data_dir)

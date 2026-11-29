@@ -40,6 +40,7 @@
 <body>
   <div class="toolbar">
     <strong>Cabri G2 Hardware Emulator</strong>
+    <label>Bridge <input id="baseUrlInput" type="text" placeholder="https://cabri.oliebol.synology.me" style="width:230px;" /></label>
     <label>Token <input id="tokenInput" type="password" placeholder="Paste DEVICE_TOKEN" autocomplete="off" /></label>
     <button id="connectBtn">Connect</button>
     <label><input id="offlineToggle" type="checkbox" /> Offline Flight-Bag Mode</label>
@@ -106,6 +107,11 @@ function log(msg) {
   const row = document.createElement("div");
   row.textContent = `[${ts}] ${msg}`;
   logEl.prepend(row);
+}
+
+function apiUrl(path) {
+  const base = (document.getElementById("baseUrlInput").value || "").trim().replace(/\/+$/, "");
+  return base ? `${base}${path}` : path;
 }
 
 function authHeaders() {
@@ -178,7 +184,7 @@ async function fetchScreen(screenId, extra = {}) {
     online: "true",
     ...extra,
   });
-  const resp = await fetch(`/api/v1/screen/${screenId}?${params}`, { headers: authHeaders() });
+  const resp = await fetch(apiUrl(`/api/v1/screen/${screenId}?${params}`), { headers: authHeaders() });
   if (!resp.ok) { log(`Screen error ${resp.status}`); return; }
   const fmt = resp.headers.get("X-Pixel-Format") || "1bit";
   const actualOrient = resp.headers.get("X-Orientation") || state.orientation;
@@ -220,11 +226,11 @@ function renderOfflineScreen(screenId) {
 
 async function syncOfflinePack() {
   log("Downloading offline bundle from bridge...");
-  const mResp = await fetch("/api/v1/offline/manifest", { headers: authHeaders() });
+  const mResp = await fetch(apiUrl("/api/v1/offline/manifest"), { headers: authHeaders() });
   if (!mResp.ok) { log(`Manifest error ${mResp.status}`); return; }
   const man = await mResp.json();
   for (const a of man.assets) {
-    const r = await fetch(`/api/v1/offline/asset/${a.name}`, { headers: authHeaders() });
+    const r = await fetch(apiUrl(`/api/v1/offline/asset/${a.name}`), { headers: authHeaders() });
     if (!r.ok) { log(`Asset error ${a.name}: ${r.status}`); continue; }
     if (a.name.endsWith(".json")) {
       state.offlineCache[a.name] = await r.json();
@@ -237,7 +243,7 @@ async function syncOfflinePack() {
 
 async function playPcmAudio(audioId) {
   if (!audioId) { log("No audio clip available for this screen."); return; }
-  const resp = await fetch(`/api/v1/audio/${audioId}`, { headers: authHeaders() });
+  const resp = await fetch(apiUrl(`/api/v1/audio/${audioId}`), { headers: authHeaders() });
   if (!resp.ok) { log("Audio fetch failed"); return; }
   const raw = new Int16Array(await resp.arrayBuffer());
   const actx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
@@ -259,7 +265,7 @@ async function startQuiz(count = 10) {
     return fetchScreen("quiz_q");
   }
   log(`Generating ${count}Q quiz...`);
-  const resp = await fetch("/api/v1/quiz/generate", {
+  const resp = await fetch(apiUrl("/api/v1/quiz/generate"), {
     method: "POST",
     headers: { ...authHeaders(), "Content-Type": "application/json" },
     body: JSON.stringify({ count }),
@@ -273,7 +279,7 @@ async function startQuiz(count = 10) {
 
 async function handleSoftkey(idx) {
   if (state.screen === "home") {
-    if (idx === 0) { state.orientation = "portrait"; state.page = 0; if (!state.offline) await fetch("/api/v1/lesson/prepare", { method:"POST", headers:{...authHeaders(),"Content-Type":"application/json"}, body:"{}" }); await fetchScreen("lesson"); }
+    if (idx === 0) { state.orientation = "portrait"; state.page = 0; if (!state.offline) await fetch(apiUrl("/api/v1/lesson/prepare"), { method:"POST", headers:{...authHeaders(),"Content-Type":"application/json"}, body:"{}" }); await fetchScreen("lesson"); }
     if (idx === 1) await startQuiz(10);
     if (idx === 2) { state.orientation = "landscape"; await fetchScreen("ehle_atis"); }
     if (idx === 3) { state.orientation = "landscape"; await fetchScreen("ehle_circuit"); }
@@ -282,8 +288,8 @@ async function handleSoftkey(idx) {
     if (idx === 1 && state.page + 1 < state.totalPages) { state.page++; await fetchScreen("lesson"); }
     if (idx === 2) await startQuiz(10);
     if (idx === 3 && !state.offline) {
-      const h = await (await fetch("/api/v1/health", { headers: authHeaders() })).json();
-      await fetch("/api/v1/lesson/complete", { method:"POST", headers:{...authHeaders(),"Content-Type":"application/json"}, body: JSON.stringify({ day: h.next_day }) });
+      const h = await (await fetch(apiUrl("/api/v1/health"), { headers: authHeaders() })).json();
+      await fetch(apiUrl("/api/v1/lesson/complete"), { method:"POST", headers:{...authHeaders(),"Content-Type":"application/json"}, body: JSON.stringify({ day: h.next_day }) });
       log(`Marked Day ${h.next_day} complete!`);
       state.orientation = "portrait";
       await fetchScreen("home");
@@ -304,7 +310,7 @@ async function handleSoftkey(idx) {
       else {
         const payload = { topic: state.quizMeta.topic, score: `${state.quizCorrectCount}/${total}`, missed_concepts: state.quizMissed };
         if (state.offline) { state.pendingSync.push(payload); log(`Queued offline quiz score: ${payload.score}`); }
-        else { await fetch("/api/v1/quiz/submit", { method:"POST", headers:{...authHeaders(),"Content-Type":"application/json"}, body: JSON.stringify(payload) }); log(`Submitted quiz score: ${payload.score}`); }
+        else { await fetch(apiUrl("/api/v1/quiz/submit"), { method:"POST", headers:{...authHeaders(),"Content-Type":"application/json"}, body: JSON.stringify(payload) }); log(`Submitted quiz score: ${payload.score}`); }
         state.orientation = "portrait"; await fetchScreen("home");
       }
     }
@@ -312,10 +318,10 @@ async function handleSoftkey(idx) {
     if (idx === 3) { state.orientation = "portrait"; await fetchScreen("home"); }
   } else if (state.screen === "ehle_atis") {
     if (idx === 0 && !state.offline) {
-      const data = await (await fetch("/api/v1/ehle/atis?include_audio=true", { headers: authHeaders() })).json();
+      const data = await (await fetch(apiUrl("/api/v1/ehle/atis?include_audio=true"), { headers: authHeaders() })).json();
       await playPcmAudio(data.audio_id);
     }
-    if (idx === 1 && !state.offline) { await fetch("/api/v1/ehle/atis?force_refresh=true", { headers: authHeaders() }); await fetchScreen("ehle_atis"); }
+    if (idx === 1 && !state.offline) { await fetch(apiUrl("/api/v1/ehle/atis?force_refresh=true"), { headers: authHeaders() }); await fetchScreen("ehle_atis"); }
     if (idx === 2) { state.orientation = "landscape"; await fetchScreen("ehle_circuit"); }
     if (idx === 3) { state.orientation = "portrait"; await fetchScreen("home"); }
   } else if (state.screen === "ehle_circuit") {
@@ -451,7 +457,7 @@ async function stopPtt() {
   }
   const mode = state.rtMode ? "rt_drill" : "coach";
   try {
-    const resp = await fetch(`/api/v1/voice/ptt?mode=${mode}`, {
+    const resp = await fetch(apiUrl(`/api/v1/voice/ptt?mode=${mode}`), {
       method: "POST",
       headers: { ...authHeaders(), "Content-Type": "audio/wav" },
       body: wavBytes,
@@ -477,14 +483,21 @@ pttBtn.addEventListener("mouseleave", stopPtt);
 pttBtn.addEventListener("touchstart", (e) => { e.preventDefault(); startPtt(); });
 pttBtn.addEventListener("touchend", (e) => { e.preventDefault(); stopPtt(); });
 
+const baseUrlInput = document.getElementById("baseUrlInput");
+const defaultBase = window.location.protocol.startsWith("http") ? window.location.origin : "https://cabri.oliebol.synology.me";
+baseUrlInput.value = localStorage.getItem("cabri_bridge_url") || defaultBase;
+
 const tokenInput = document.getElementById("tokenInput");
 const savedToken = localStorage.getItem("cabri_device_token") || "";
 if (savedToken) tokenInput.value = savedToken;
 
 document.getElementById("connectBtn").addEventListener("click", () => {
-  const val = tokenInput.value.trim();
-  localStorage.setItem("cabri_device_token", val);
+  localStorage.setItem("cabri_bridge_url", baseUrlInput.value.trim());
+  localStorage.setItem("cabri_device_token", tokenInput.value.trim());
   fetchScreen("home");
+});
+baseUrlInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") document.getElementById("connectBtn").click();
 });
 tokenInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter") document.getElementById("connectBtn").click();
