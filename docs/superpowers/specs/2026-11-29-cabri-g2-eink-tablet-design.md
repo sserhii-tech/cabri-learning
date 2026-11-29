@@ -1,0 +1,251 @@
+# Cabri G2 E-Ink Flight Coach Tablet — Design Specification
+
+**Date:** 2026-11-29
+**Status:** Draft — Pending User Review
+**Target Repo (Upstream PWA):** `yaroslawaalice-W/cabri-g2-coach`
+**Workspace:** `c:\code\cabri-learning`
+
+---
+
+## 1. Purpose & Vision
+
+Build a dedicated, gift-ready e-ink flight-training kneeboard and desk companion for a PPL(H) student training on the **Guimbal Cabri G2** at **Lelystad Airport (EHLE)**. The device integrates seamlessly with her existing [`cabri-g2-coach`](https://github.com/yaroslawaalice-W/cabri-g2-coach) PWA via two-way GitHub sync (`progress_log.json`), while adding tactile aviation controls, Push-to-Talk (PTT) voice coaching & EHLE radio-telephony drills, live EHLE METAR/ATIS readouts, and an always-available offline aviation kneeboard.
+
+### Core Goals
+- **Dual-context usability:** Long-battery cordless kneeboard (couch / flight bag / EHLE) **and** docked desk/MSFS sim-rig avionics display.
+- **Dual orientation:** Supports both **Portrait (`480×800`)** for lessons/quizzes and **Landscape (`800×480`)** for EHLE circuit maps, limits tables, and live ATIS dashboard using a single short-edge avionics control bar.
+- **Offline resilience:** Essential EHLE diagrams, Cabri G2 quick-reference cards, cached daily lesson, weak spots, and 2 pre-generated A/B/C/D quizzes work with zero Wi-Fi; completed offline quizzes queue and sync to GitHub upon reconnect.
+- **Build pragmatism:** Off-the-shelf breakouts + single small bezel perfboard + Docker container on existing Synology NAS (keeping ESP32 firmware lean and hardware assembly achievable in 1–2 weekends).
+
+---
+
+## 2. System Architecture
+
+```
+┌──────────────────────────────────────┐   LAN HTTP (Bearer)   ┌──────────────────────────────────────┐
+│  Cabri G2 E-Ink Tablet (ESP32-S3)    │◄─────────────────────►│  Synology Docker: cabri-bridge       │
+│  FireBeetle 2 S3 (16MB / 8MB PSRAM)  │                       │  Python 3.12 + FastAPI + Pillow/SVG  │
+├──────────────────────────────────────┤                       ├──────────────────────────────────────┤
+│ • Waveshare 7.5" V2 B&W (800×480)    │                       │ • Upstream sync: yaroslawaalice-W/   │
+│   0.4s partial / 1.5s fast / 4s full │                       │   cabri-g2-coach (data.js + progress)│
+│ • Dual-orientation avionics bezel    │                       │ • Gemini API: Lessons, Quizzes,      │
+│   (4× softkeys, EC11, PTT, Home)     │                       │   PTT audio Q&A, RT drills, TTS      │
+│ • INMP441 I2S Mic + MAX98357A Amp    │                       │ • GitHub API: safe pull-merge-push   │
+│ • LittleFS Offline Pack + Sync Queue │                       │   of progress_log.json               │
+│ • Deep sleep (<0.5s RTC button wake) │                       │ • Live EHLE METAR/TAF -> Active RWY, │
+└──────────────────────────────────────┘                       │   wind calc, spoken ATIS synthesis   │
+                                                               │ • Pre-packed 1-bit / 4-gray frames   │
+                                                               └──────────────────────────────────────┘
+```
+
+### Responsibility Split
+| Layer | Responsibilities | Deliberately Excluded |
+| :--- | :--- | :--- |
+| **Synology Docker (`server/`)** | Gemini API calls (text + audio + TTS), GitHub `progress_log.json` merge/sync, upstream `data.js` sync, live EHLE METAR/TAF + ATIS synthesis, Pillow/CairoSVG bitmap rendering, Offline Bundle packing. | No direct hardware GPIO, no heavy headless browser (Chromium). |
+| **ESP32-S3 Firmware (`firmware/`)** | SPI e-paper rendering (partial/fast/full + anti-ghosting), PCF8574 + EC11 input handling, I2S WAV recording into PSRAM, raw PCM playback, LittleFS offline bundle & quiz-result queue, deep sleep & battery protection, Wi-Fi captive portal. | No Gemini/GitHub secrets on device, no complex HTML/Markdown layout engine, no MP3 decoder (uses raw 16 kHz PCM). |
+| **3D Enclosure & Dock (`enclosure/`)** | 2-piece protective clamshell (front bezel + back shell with Cabri G2 motif), keycaps (including red PTT), and weighted dual-orientation desk/MSFS dock with magnetic USB-C channel. | No fragile custom pogo-pin PCBs. |
+
+---
+
+## 3. Functional Modes & User Experience
+
+| Mode | Default Orientation | Online Behavior | Offline Behavior |
+| :--- | :--- | :--- | :--- |
+| **Home Menu** | Portrait | Shows `next_day`, progress bar (`X / 37`), battery %, Wi-Fi/sync badge, and 4 softkey shortcuts. | Same, with `OFFLINE` badge and local cached counts. |
+| **Today's Lesson** | Portrait | Generates/fetches structured lesson for `next_day` (Ground Study, Key Numbers & Flows, MSFS EHLE Exercise); paginated via EC11; `Complete Day` pushes to GitHub. | Displays cached lesson for `next_day`; `Complete Day` queues in `pending_sync.json`. |
+| **A/B/C/D Quiz** | Portrait | Generates 10Q or 20Q quiz (70% syllabus / 30% weak spots); pressing physical `S1–S4` gives 0.4 s partial-refresh grading + explanation + optional spoken readout; pushes score & weak spots to GitHub. | Runs from 2 pre-cached offline quizzes (10Q each); scores & missed concepts queue in `pending_sync.json` and auto-sync when back online. |
+| **PTT Coach & EHLE RT Drill** | Portrait + Audio | Hold `PTT` from any screen to record up to 30 s (16 kHz mono WAV). Supports **Flight Coach Q&A / MSFS Debrief** and **EHLE Radio Drill** (Delivery `123.680` / Tower `135.180` phraseology critique + spoken readback). | Displays crisp `"Wi-Fi required for live PTT coach"` toast (no hang). |
+| **Live EHLE Weather & ATIS** | Landscape | Fetches official live EHLE METAR/TAF (10 min cache). Shows active runway (**RWY 05 LH** vs **RWY 23 RH**), wind vector, headwind/crosswind vs. Cabri 35 kt hover limit, QNH, temp/dewpoint, density altitude, and **`Play ATIS`** softkey for realistic synthesized ATIS broadcast. | Shows last cached EHLE METAR with age timestamp (`CACHED 4h AGO`). |
+| **Aviation Kneeboard & Diagrams** | Landscape (flippable) | Synced automatically as part of the Offline Bundle. | **100% offline always:** (1) EHLE Airport & South-Side Helicopter Circuit Diagram (`120.730 / 123.680 / 135.180`, `-13 ft`), (2) Cabri G2 V-Speeds & NR Green Arc (`515–540 RPM`), (3) ETL / VRS / Hover / Autorotation / Hover-Engine-Failure flows, (4) Current `weak_spots_to_drill`. |
+| **Desk Idle Screen** | Landscape | Rendered right before entering deep sleep: Next Day status, top 3 Weak Spots, latest EHLE METAR & Active Runway, battery %. | Renders latest locally cached status + EHLE quick frequencies. |
+
+---
+
+## 4. Hardware Bill of Materials (BOM)
+
+All core electronic parts are selected for availability at **TinyTronics NL** (or equivalent EU suppliers) and straightforward through-hole / breakout soldering.
+
+| Category | Component | Exact Model / Specification | Qty | Est. EUR | Notes |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| Display | 7.5" B&W E-Paper HAT | Waveshare 7.5" E-Paper HAT (B&W, **V2, 800×480**) — `WS-13504` | 1 | €62 | Confirm listing specifies **V2 / 800×480** and includes the Driver HAT. Set HAT resistor switch to `0.47`. |
+| MCU | ESP32-S3 Dev Board | DFRobot **FireBeetle 2 ESP32-S3 (`DFR0975`, N16R8)** | 1 | €14 | Must be **16 MB Flash / 8 MB OPI PSRAM (`N16R8`)**, not 4 MB `N4`. Includes `ETA6003` LiPo charger + JST PH 2.0. |
+| Battery | Flat LiPo Pack | 3.7 V **2500–3000 mAh** flat pouch LiPo (≤ 7 mm thick, JST PH 2.0, built-in PCM protection) | 1 | €12 | **Verify JST PH 2.0 +/- polarity** against FireBeetle silkscreen before first connection! |
+| Mic | I2S MEMS Mic | `INMP441` I2S MEMS Microphone breakout | 1 | €4 | Omnidirectional digital mic; mount facing front bezel pinhole. |
+| Amp | I2S Class-D Amp | DFRobot `MAX98357A` I2S Amplifier (2.5 W) breakout | 1 | €6 | Powered from FireBeetle `VCC` (3.7–5 V); `<1 µA` sleep via `SD_MODE`. |
+| Speaker | Slim Speaker | 8 Ω 1 W–2 W mini flat enclosed speaker (≤ 6 mm thick, e.g., 28×14 mm) | 1 | €3 | Mount behind rear/side acoustic slots. |
+| Expander | I2C GPIO Expander | `PCF8574` I2C 8-bit I/O Expander breakout | 1 | €3 | Consolidates all 6 bezel buttons onto 4 wires + `INT` wake. |
+| Buttons | Tactile Switches | 6×6 mm tactile switches (or low-profile Kailh Choc) | 6 | €3 | `S1/A`, `S2/B`, `S3/C`, `S4/D`, `HOME/BACK`, `PTT`. |
+| Encoder | Rotary Encoder | `EC11` rotary encoder with push switch + low-profile knurled knob | 1 | €3 | Same component used in `eink-thermostat`. |
+| Power / Misc | Passives & Mech | `2× 1 MΩ` resistors, `1× 100 nF` ceramic cap, mini SPDT slide power switch, ~30×90 mm perfboard, M2.5×6 mm screws + M2.5 heat-set inserts, 1 mm EVA foam strip, magnetic USB-C cable | 1 set | €12 | Slide switch provides hard flight-bag power cutoff; magnetic USB-C enables snap-in dock charging. |
+
+**Estimated Total:** **~€122** (excluding 3D-printer filament).
+
+---
+
+## 5. Electrical & GPIO Pinout Invariants
+
+### FireBeetle 2 ESP32-S3 (`DFR0975`) Pin Allocation
+All **21 used pins** avoid boot strapping pins (`GPIO 0, 3, 45, 46, 47`), internal OPI PSRAM pins (`GPIO 33–37`), and native USB-CDC pins (`GPIO 19, 20`).
+
+| Subsystem | Signal | ESP32-S3 GPIO | Direction / Notes |
+| :--- | :--- | :---: | :--- |
+| **I2C Bus (`PCF8574` + future)** | `SDA` | `GPIO 1` | Pull-ups on `PCF8574` breakout |
+| | `SCL` | `GPIO 2` | 100–400 kHz |
+| | `INT` | `GPIO 7` | **RTC wake** (`ext1` active-LOW — any button wakes device) |
+| **EC11 Rotary Encoder** | `A` | `GPIO 4` | Quadrature phase A (internal pull-up) |
+| | `B` | `GPIO 5` | Quadrature phase B (internal pull-up) |
+| | `SW` | `GPIO 6` | **RTC wake** (`ext1` active-LOW — knob press wakes device) |
+| **Battery Monitor** | `VBAT_ADC` | `GPIO 8` | `ADC1_CH7` via `1 MΩ / 1 MΩ` divider + `100 nF` cap from Battery `+` (`TP9`/JST `+`); ~2 µA draw |
+| **Waveshare 7.5" V2 (SPI)** | `CS` | `GPIO 10` | Output |
+| | `DC` | `GPIO 11` | Output |
+| | `RST` | `GPIO 12` | Output |
+| | `BUSY` | `GPIO 13` | Input |
+| | `PWR` | `GPIO 14` | Output (`HIGH` active, `LOW` cuts HAT power in sleep — Rev 2.3+ HAT) |
+| | `MOSI` (`DIN`) | `GPIO 15` | SPI MOSI |
+| | `CLK` | `GPIO 17` | SPI SCK |
+| **`INMP441` I2S Mic (I2S0)** | `SD` | `GPIO 16` | Data in (`L/R` pin wired to `GND` for Left channel) |
+| | `SCK` | `GPIO 18` | Bit clock |
+| | `WS` | `GPIO 38` | Word select |
+| **`MAX98357A` I2S Amp (I2S1)** | `DIN` | `GPIO 9` | Data out |
+| | `SD_MODE` | `GPIO 21` | Output (`HIGH` active, `LOW` `<1 µA` shutdown; also mirrors onboard LED for debug) |
+| | `BCLK` | `GPIO 43` | Bit clock (free because logging uses USB-CDC) |
+| | `LRC` | `GPIO 44` | Left/Right clock |
+
+### `PCF8574` Button Mapping (I2C Address `0x20`, Active-LOW)
+- `P0`: `S1` (`A`)
+- `P1`: `S2` (`B`)
+- `P2`: `S3` (`C`)
+- `P3`: `S4` (`D`)
+- `P4`: `HOME / BACK` (short = Back, long ≥ 800 ms = Home, double-press = Flip Portrait ↔ Landscape)
+- `P5`: `PTT` (hold ≥ 200 ms = record audio, release = send)
+- `P6–P7`: Spare
+
+### Power Management & Deep Sleep
+- **Active Wi-Fi + Audio:** ~120–250 mA peak -> ~12–18 hours active study on 2800 mAh LiPo.
+- **Deep Sleep:** `PWR (GPIO 14) = LOW`, `SD_MODE (GPIO 21) = LOW`, `INMP441` idle, ESP32-S3 `ext1` wake on `GPIO 6 | GPIO 7` (LOW) -> target `<150 µA` standby -> **weeks** of shelf/kneeboard standby.
+- **Inactivity Timer:** Auto-sleeps after **3 minutes** idle (renders Desk Idle Screen before sleeping).
+- **Battery Protection:** Shows `LOW BATT` banner at `<15%` (`3.50 V`), forces safe Desk Idle + indefinite sleep at `<5%` (`3.30 V`) until charged.
+
+---
+
+## 6. Mechanical Design & 3D-Printed Enclosure / Dock
+
+### Dimensions & Dual-Orientation Ergonomics
+- **Panel Envelope:** `170.2 × 111.2 × 1.2 mm` (active area `163.2 × 97.9 mm`).
+- **Target Tablet Size:** **`212 × 126 × 15 mm`** (6 mm side/top margins, 30 mm control bezel along one short edge).
+- **Orientation Mechanics:**
+  - **Portrait (`480×800`):** Control bezel at **bottom** (`S1–S4` horizontal directly below on-screen `A/B/C/D` softkey boxes; `PTT`, `HOME`, `EC11` below them).
+  - **Landscape (`800×480`, rotated 90° CCW):** Control bezel becomes **right-hand avionics column** (`S1–S4` stacked vertically alongside on-screen softkey boxes like a Cabri EPM / G1000; `EC11` & `PTT` under right thumb).
+
+### Enclosure Details (`enclosure/`)
+- **2-Piece Clamshell:** Front bezel + Rear shell joined from the rear with **6× M2.5 brass heat-set inserts** (clean screw-free front face).
+- **Glass Protection:** 1.5 mm protective front lip around active area + 1 mm EVA foam backing behind the display glass; internal ribs keep the LiPo pouch separated from the fragile glass backplane.
+- **Acoustics & I/O:** 2 mm front mic pinhole directly over `INMP441` acoustic port; slotted side/rear speaker grille; recessed slide power switch and flush USB-C cutout on the control edge.
+- **Aesthetics:** Matte dark charcoal/black PLA or PETG body, **red filament `PTT` keycap**, recessed elastic kneeboard-strap slots on back, and subtle embossed **Cabri G2 rotor silhouette + `"EHLE • G2"`**.
+- **Weighted Dual-Orientation Dock:** 30° angled stand with a hollow base chamber (weighted with spare hardware/coins), stepped cradle supporting **both Landscape (low-profile under MSFS monitor) and Portrait (reading stand)**, and an integrated clip channel for a **magnetic USB-C cable**.
+
+---
+
+## 7. Software Specification & API Contract
+
+### 7.1 Synology Docker Bridge (`server/`)
+
+#### Configuration (`.env` — never stored on ESP32)
+```ini
+DEVICE_TOKEN=<random-32-byte-hex>
+GEMINI_API_KEY=<AIza...>
+GEMINI_MODEL=gemini-4-hydrogen
+GEMINI_TTS_MODEL=gemini-2.5-flash-preview-tts   # configurable fallback if model name changes
+GITHUB_REPO=yaroslawaalice-W/cabri-g2-coach
+GITHUB_TOKEN=<github_pat_...>
+EHLE_METAR_CACHE_SECONDS=600
+PORT=8742
+```
+
+#### Core Modules (`server/app/`)
+1. `upstream_sync.py` — Periodically fetches `data.js` from `GITHUB_REPO` (caching locally under `/data/cache/`), safely parsing `SKILL_INSTRUCTIONS` and `DEFAULT_PROGRESS` without executing JS.
+2. `github_sync.py` — Reads & writes `progress_log.json` using GitHub Contents API with SHA concurrency control. On write, always pulls latest remote JSON and merges:
+   - `completed_days`: sorted union of local + remote day integers.
+   - `next_day`: `max(remote.next_day, max(completed_days) + 1)`.
+   - `quiz_history`: append new entries deduplicated by `(topic, score, timestamp/order)`.
+   - `weak_spots_to_drill`: updated from latest graded quiz while preserving un-drilled remote entries.
+3. `gemini_service.py` — Constructs system prompt matching `cabri-g2-coach` (`SKILL_INSTRUCTIONS` + live `progress_log.json`).
+   - Lesson generation -> structured sections paginated cleanly into `480×800` cards.
+   - Quiz generation -> parses `<quiz_json>` strictly with JSON schema validation and 1 automatic retry on malformed output.
+   - PTT audio handler -> sends recorded 16 kHz WAV directly to Gemini multimodal input (`coach` mode or `rt_drill` mode) -> returns concise e-ink text + optional TTS audio converted to raw **16 kHz, 16-bit signed mono PCM**.
+4. `ehle_weather.py` — Queries official AviationWeather.gov METAR/TAF API (`station=EHLE`), caches 10 min, computes:
+   - Active Runway: **RWY 05** (heading 052°, **Left-Hand** south-side circuit) vs **RWY 23** (heading 232°, **Right-Hand** south-side circuit) based on headwind component.
+   - Headwind / Crosswind components + warning badge if gusts exceed **25 kt** or Cabri **35 kt** max hover wind.
+   - Density Altitude from field elevation (`-13 ft`), QNH, and OAT.
+   - Spoken ATIS script (realistic EASA/Dutch Lelystad format) synthesized on demand to 16 kHz PCM.
+5. `renderer.py` — Renders all screens using **Pillow + CairoSVG** to exact `800×480` (Landscape) or `480×800` (Portrait, rotated internally to panel's `800×480` buffer) packed bitmaps:
+   - **1-bit packed (`48,000` bytes):** Fast/partial refresh for menus, lessons, quizzes, PTT replies.
+   - **2-bit 4-gray packed (`96,000` bytes):** High-contrast static diagrams (EHLE circuit map, Desk Idle dashboard).
+   - Every screen draws aligned softkey boxes along the hardware button edge matching the active orientation.
+   - Includes a **preview CLI / web endpoint (`/debug/preview/{screen}`)** returning standard PNGs so every screen can be visually verified on a PC before hardware arrives.
+6. `offline_packer.py` — Builds a versioned manifest (`/api/v1/offline/manifest`) containing SHA-256 hashes of:
+   - Static SVG-rendered diagrams: `ehle_circuit.epd` (Landscape), `cabri_limits.epd` (Landscape), `cabri_flows.epd` (Portrait).
+   - Dynamic study snapshots: `weak_spots.epd`, `lesson_pages[0..N].epd`, `idle_dashboard.epd`.
+   - Pre-rendered Offline Quizzes (2 × 10Q): compact `quiz_{n}.json` metadata (`topic`, `correct` answer letter, `concept` tag) paired with pre-rendered `quiz_{n}_q{i}.epd` question frames and `quiz_{n}_e{i}.epd` explanation frames (~1.9 MB total in 8 MB LittleFS), eliminating any need for a C++ text-layout engine on the ESP32.
+
+#### HTTP API Endpoints (Authenticated via `Authorization: Bearer <DEVICE_TOKEN>`)
+| Method & Path | Request | Response |
+| :--- | :--- | :--- |
+| `GET /api/v1/health` | — | `{ ok, next_day, completed_count, ehle_rwy, offline_bundle_version }` |
+| `GET /api/v1/screen/{id}` | `?orientation=portrait\|landscape&page=0` | `application/octet-stream` packed `.epd` frame + headers `X-Pixel-Format`, `X-Total-Pages`, `X-Orientation`, `X-Audio-Id` |
+| `POST /api/v1/lesson/prepare` | `{ force_refresh?: bool }` | `{ day, pages, cached }` |
+| `POST /api/v1/lesson/complete` | `{ day: int }` | `{ ok, next_day, synced_github: bool }` |
+| `POST /api/v1/quiz/generate` | `{ count: 10\|20 }` | `{ quiz_id, topic, question_count }` |
+| `POST /api/v1/quiz/submit` | `{ topic, score, missed_concepts: string[], offline_id?: string }` | `{ ok, synced_github: bool, weak_spots_count }` |
+| `POST /api/v1/voice/ptt` | Raw `audio/wav` (16 kHz mono) + `?mode=coach\|rt_drill` | `{ reply_id, pages, transcript_summary, audio_id }` |
+| `GET /api/v1/ehle/atis` | `?include_audio=bool` | `{ metar_raw, active_rwy, circuit_dir, wind_kt, crosswind_kt, qnh, da_ft, audio_id }` |
+| `GET /api/v1/audio/{audio_id}` | — | `application/octet-stream` raw 16 kHz 16-bit signed mono PCM |
+| `GET /api/v1/offline/manifest` | — | `{ version, assets: [{ name, sha256, bytes }] }` |
+| `GET /api/v1/offline/asset/{name}` | — | Raw `.epd` or `.json` file for LittleFS caching |
+
+### 7.2 ESP32-S3 Firmware (`firmware/`)
+Built with **PlatformIO** (`framework = arduino`, `board = dfrobot_firebeetle2_esp32s3` with `OPI PSRAM` enabled and **16 MB partition table**: 4 MB App0 / 4 MB App1 OTA / 8 MB LittleFS).
+
+#### Firmware Modules
+- `display_driver`: Wraps Waveshare 7.5" V2 SPI (`GxEPD2`). Tracks `partial_refresh_count`; triggers an automatic clean **4.0 s full refresh** every **8 partial updates** to eliminate ghosting. Controls `PWR (GPIO 14)`.
+- `input_manager`: Reads `PCF8574` over I2C on `INT` interrupt + hardware-debounced `EC11` rotary encoder. Emits clean semantic events (`SOFTKEY_1..4`, `ENC_CW`, `ENC_CCW`, `ENC_PRESS`, `HOME_SHORT`, `HOME_LONG`, `HOME_DOUBLE`, `PTT_DOWN`, `PTT_UP`).
+- `audio_engine`: Uses `I2S0` (`INMP441`) to record up to 30 s (`~960 KB`) directly into PSRAM on `PTT_DOWN`, framing a 44-byte WAV header on `PTT_UP`. Uses `I2S1` (`MAX98357A`) to stream 16 kHz PCM chunks from HTTP directly to speaker while asserting `SD_MODE = HIGH`, pulling `LOW` immediately when playback ends.
+- `storage_sync`: Manages LittleFS `/offline/` cache and `/queue/pending_sync.json` (queuing `quiz_submit` and `lesson_complete` events created offline). On Wi-Fi wake, flushes `pending_sync.json` first, then checks `/api/v1/offline/manifest` in the background to incrementally pull updated offline assets only when hashes change.
+- `wifi_portal`: On first boot or when holding `S1 + HOME` at power-on, opens a temporary Wi-Fi AP (`Cabri-G2-Setup`) with a tiny web form to save Wi-Fi SSID/password, Synology URL, and `DEVICE_TOKEN` to NVS (`Preferences`).
+- `ui_controller`: Lean state machine managing Home, Lesson, Quiz (local 0.4 s partial-refresh selection highlight over `[A]/[B]/[C]/[D]` + pre-rendered explanation card), PTT Voice, EHLE ATIS, Offline Kneeboard, and Desk Idle states.
+
+---
+
+## 8. Error Handling & Edge Cases
+
+| Failure Scenario | Expected Behavior |
+| :--- | :--- |
+| **Wi-Fi unavailable / away from home** | After 4 s connection timeout, switch cleanly to `OFFLINE` mode; all Kneeboard diagrams, cached Lesson, Weak Spots, last EHLE METAR, and 2 Offline Quizzes remain fully usable. |
+| **Synology NAS down / unreachable** | Same graceful fallback to `OFFLINE` mode with small status footer (`BRIDGE OFFLINE`). |
+| **GitHub sync conflict with iPhone PWA** | Pull-before-push merge strategy guarantees `completed_days` and `quiz_history` from both devices are preserved; if GitHub fails transiently, changes stay queued locally and retry on next sync. |
+| **Gemini malformed quiz JSON / timeout** | `gemini_service.py` validates `<quiz_json>`, retries once with stricter schema instruction, and falls back to an informative rendered error card (never freezes ESP32). |
+| **PTT held too briefly (<0.4 s) or too long (>30 s)** | `<0.4 s` ignored with subtle toast (`Hold PTT to speak`); `>30 s` auto-stops recording and submits cleanly with chime. |
+| **Low battery during Wi-Fi sync** | Below 15%, displays warning banner; below 5%, skips Wi-Fi sync, renders `PLEASE CHARGE` Desk Idle screen, powers down HAT & Amp, and enters deep sleep. |
+
+---
+
+## 9. Verification & Phased Delivery Plan
+
+Because the project spans three clean subsystems, implementation proceeds in **3 independently verifiable phases**:
+
+1. **Phase 1 — Synology Docker Bridge (`server/`)** *(No hardware required — start immediately)*
+   - Automated `pytest` suite covering: EHLE METAR parsing & runway/crosswind math (`RWY 05` vs `23`), `progress_log.json` conflict-free merge logic, `<quiz_json>` extraction/validation, offline bundle hashing, and bitmap byte-size assertions (`48,000` / `96,000` bytes).
+   - Visual verification via `/debug/preview/*` PNG gallery confirming crisp readability in both Portrait (`480×800`) and Landscape (`800×480`).
+   - Deployed via `docker compose up -d` on Synology NAS and verified over LAN.
+
+2. **Phase 2 — Bench Electronics & ESP32-S3 Firmware (`firmware/`)**
+   - Incremental breadboard bring-up tests:
+     1. Waveshare 7.5" V2 SPI test pattern + 0.4 s partial refresh + `PWR` cutoff verification.
+     2. `PCF8574` 6-button + `EC11` + `ext1` deep-sleep wake test.
+     3. `INMP441` 5 s loopback capture -> `MAX98357A` playback test.
+     4. Battery ADC calibration + multimeter deep-sleep current check (`<200 µA` target).
+   - End-to-end LAN integration against Synology `cabri-bridge` (Lesson, Quiz, PTT Radio Drill, Live EHLE ATIS, Offline Flight-Bag Mode, and verified 2-way sync with her iPhone PWA).
+
+3. **Phase 3 — 3D-Printed Enclosure & Dock (`enclosure/`)**
+   - Parametric OpenSCAD models + tolerance test prints (screen pocket, button spacing, EC11 shaft clearance, heat-set insert bosses, magnetic USB-C dock channel).
+   - Perfboard bezel soldering, final clamshell assembly, drop/bag flex check, and full gift-readiness walkthrough.
