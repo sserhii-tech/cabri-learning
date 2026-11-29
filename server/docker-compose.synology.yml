@@ -6,6 +6,7 @@
 services:
   cabri-bridge:
     image: ghcr.io/<your-github-username>/cabri-bridge:latest
+    pull_policy: always
     container_name: cabri-bridge
     restart: unless-stopped
     ports:

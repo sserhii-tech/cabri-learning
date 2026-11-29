@@ -169,6 +169,7 @@
         </div>
         <div class="row">
           <button id="createProfileBtn" class="btn-primary">+ Create / Update Profile</button>
+          <span id="profileStatus" class="muted"></span>
         </div>
       </div>
     </div>
@@ -651,24 +652,46 @@ document.getElementById("saveWifiBtn").addEventListener("click", () => {
 });
 
 document.getElementById("createProfileBtn").addEventListener("click", async () => {
+  const statusEl = document.getElementById("profileStatus");
+  const rawName = document.getElementById("newProfName").value.trim();
+  const rawId = document.getElementById("newProfId").value.trim() || rawName;
+  const slug = rawId.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
   const payload = {
-    id: document.getElementById("newProfId").value.trim().toLowerCase(),
-    display_name: document.getElementById("newProfName").value.trim(),
+    id: slug,
+    display_name: rawName || slug,
     sync_github: document.getElementById("newProfSync").checked,
     github_repo: document.getElementById("newProfRepo").value.trim(),
     github_path: document.getElementById("newProfPath").value.trim() || "progress_log.json",
   };
-  if (!payload.id) { log("Profile ID is required (lowercase letters/numbers/-/_)."); return; }
-  const resp = await fetch(apiUrl("/api/v1/profiles"), {
-    method: "POST",
-    headers: { ...authHeaders(), "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (!resp.ok) { log(`Create profile failed (${resp.status})`); return; }
-  document.getElementById("newProfId").value = "";
-  document.getElementById("newProfName").value = "";
-  log(`Saved profile '${payload.id}'`);
-  await loadProfiles();
+  if (!payload.id) {
+    statusEl.textContent = "Enter a Profile ID or Display Name first.";
+    log("Profile ID is required (lowercase letters/numbers/-/_).");
+    return;
+  }
+  statusEl.textContent = "Saving...";
+  try {
+    const resp = await fetch(apiUrl("/api/v1/profiles"), {
+      method: "POST",
+      headers: { ...authHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      let detail = "";
+      try { detail = (await resp.json()).detail || ""; } catch {}
+      const msg = `Failed (${resp.status})${detail ? ": " + detail : ""}`;
+      statusEl.textContent = msg;
+      log(`Create profile ${msg}`);
+      return;
+    }
+    document.getElementById("newProfId").value = "";
+    document.getElementById("newProfName").value = "";
+    statusEl.textContent = `Saved '${payload.id}'!`;
+    log(`Saved profile '${payload.id}'`);
+    await loadProfiles();
+  } catch (err) {
+    statusEl.textContent = `Network error: ${err.message}`;
+    log(`Create profile network error: ${err.message}`);
+  }
 });
 
 // Real browser mic -> 16kHz mono WAV PTT upload
