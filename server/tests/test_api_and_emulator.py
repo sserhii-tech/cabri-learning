@@ -92,7 +92,10 @@ def test_core_endpoints_and_screen_frames(tmp_path: Path):
     assert asset.status_code == 200 and len(asset.content) == 96000
 
     # Debug PNG preview & Emulator HTML
-    png = client.get("/debug/preview/ehle_circuit?orientation=landscape")
+    root = client.get("/")
+    assert root.status_code == 200 and root.json() == {"service": "cabri-bridge", "ok": True}
+    assert client.get("/debug/preview/ehle_circuit?orientation=landscape").status_code == 401
+    png = client.get("/debug/preview/ehle_circuit?orientation=landscape", headers=headers)
     assert png.status_code == 200 and png.content.startswith(b"\x89PNG")
     emu = client.get("/emulator")
     assert emu.status_code == 200 and "Cabri G2 Hardware Emulator" in emu.text
@@ -167,7 +170,8 @@ def test_all_screens_error_paths_and_emulator_injection(tmp_path: Path):
     # Emulator HTML token injection and clean JS/UTF-8 check
     emu = client.get("/emulator")
     assert emu.status_code == 200
-    assert 'value="secret-tok"' in emu.text
+    assert "secret-tok" not in emu.text
+    assert "cabri_device_token" in emu.text
     assert "__DEFAULT_TOKEN__" not in emu.text
     assert "async def" not in emu.text
     assert "Rotate 90°" in emu.text

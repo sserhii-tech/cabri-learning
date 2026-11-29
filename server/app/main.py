@@ -1,5 +1,4 @@
 import hmac
-import html
 import io
 import uuid
 from pathlib import Path
@@ -285,7 +284,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         media = "application/json" if name.endswith(".json") else "application/octet-stream"
         return Response(content=data, media_type=media)
 
-    @app.get("/debug/preview/{screen_id}")
+    @app.get("/")
+    async def root():
+        return {"service": "cabri-bridge", "ok": True}
+
+    @app.get("/debug/preview/{screen_id}", dependencies=[Depends(require_token)])
     async def debug_preview(screen_id: str, orientation: Orientation = "portrait", page: int = 0):
         img, _, _, _, _ = await _render_screen_image(screen_id, orientation, page, "", "", "", 95, True)
         buf = io.BytesIO()
@@ -295,8 +298,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/emulator", response_class=HTMLResponse)
     async def emulator_page():
         page_html = (STATIC_DIR / "emulator.html").read_text(encoding="utf-8")
-        safe_token = html.escape(cfg.device_token, quote=True)
-        return HTMLResponse(page_html.replace("__DEFAULT_TOKEN__", safe_token))
+        return HTMLResponse(page_html)
 
     return app
 
