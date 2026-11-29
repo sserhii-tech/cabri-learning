@@ -69,7 +69,7 @@ Locked to the confirmed **TinyTronics NL** order (+ flat LiPo battery sourced se
 | :--- | :--- | :--- | :---: | :--- |
 | Display | 7.5" B&W E-Paper HAT | Waveshare 7.5" E-Ink E-Paper Display (`WS-13504`, SKU `002722`) | 1 (1) | 800×480 B&W V2 with Driver HAT + cable included. Set HAT resistor switch to `0.47`. |
 | MCU | ESP32-S3 Dev Board | DFRobot **FireBeetle 2 ESP32-S3-U** (`DFR0975-U`, SKU `005099`) | 1 (2) | **16 MB Flash / 8 MB OPI PSRAM**, `ETA6003` LiPo charger + JST PH 2.0, external 2.4 GHz u.FL antenna included. Leave OV2640 camera unplugged. |
-| Battery | Flat LiPo Pack | 3.7 V **2500 mAh** flat pouch LiPo (JST PH 2.0, built-in PCM protection — Kiwi Electronics NL) | 1 | **Verify JST PH 2.0 `+/-` polarity** against FireBeetle silkscreen before first connection! |
+| Battery | Flat LiPo Pack | **Akyga `LP503759`** 3.7 V **1350 mAh** flat pouch LiPo (5.0 × 37 × 59 mm, built-in PCM — Conrad.nl `3385852`) | 1 (2) | Use **1 cell** (keep 2nd as spare — do not parallel unmatched cells). Ships with red **JST-BEC (2.54 mm)** plug; adapt to JST-PH 2.0 or solder via slide power switch to FireBeetle BAT pads (**verify `+`/`-` polarity!**). |
 | Mic | Digital PDM Mic | **M5Stack PDM Unit (`SPM1423` / `U089`)**, SKU `002997` | 1 (2) | 2-wire digital PDM (`CLK` + `DAT`, powered from `3V3`). Uses ESP32-S3 native I2S0 PDM RX mode. |
 | Amp | I2S Class-D Amp | DFRobot **`MAX98357` I2S Amplifier Module 2.5 W**, SKU `004604` | 1 (2) | Powered from FireBeetle `VCC` (3.7–5 V); `<1 µA` sleep via `SD` pin. |
 | Speaker | Slim Speaker | **Speaker 8 Ω 1 W 40 mm**, SKU `007512` | 1 (2) | ~5 mm thin round speaker; mount behind rear/side acoustic slots. |
@@ -122,8 +122,8 @@ All **20 used pins** avoid boot strapping pins (`GPIO 0, 3, 45, 46, 47`), intern
   - *Note:* Deep-sleep wake is triggered by any `S1–S4`, `HOME`, or `EC11` knob press (`GPIO 6 | GPIO 7`).
 
 ### Power Management & Deep Sleep
-- **Active Wi-Fi + Audio:** ~120–250 mA peak -> ~10–16 hours active study on 2500 mAh LiPo.
-- **Deep Sleep:** `PWR (GPIO 14) = LOW`, `SD_MODE (GPIO 21) = LOW`, `DFR0991` LED OFF, `SPM1423` clock stopped, ESP32-S3 `ext1` wake on `GPIO 6 | GPIO 7` (LOW) -> target `<150–250 µA` standby -> **weeks** of shelf/kneeboard standby.
+- **Active Wi-Fi + Audio:** ~120–250 mA peak -> ~6–9 hours active study on 1350 mAh LiPo.
+- **Deep Sleep:** `PWR (GPIO 14) = LOW`, `SD_MODE (GPIO 21) = LOW`, `DFR0991` LED OFF, `SPM1423` clock stopped, ESP32-S3 `ext1` wake on `GPIO 6 | GPIO 7` (LOW) -> target `<150–250 µA` standby -> **2+ weeks** of shelf/kneeboard standby (and charges automatically whenever docked).
 - **Inactivity Timer:** Auto-sleeps after **3 minutes** idle (renders Desk Idle Screen before sleeping).
 - **Battery Protection:** Shows `LOW BATT` banner at `<15%` (`3.50 V`), forces safe Desk Idle + indefinite sleep at `<5%` (`3.30 V`) until charged.
 
