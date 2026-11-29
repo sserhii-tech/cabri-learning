@@ -191,7 +191,7 @@ class EinkRenderer:
             y3 = self._draw_wrapped(draw, f"- {spot}", 22, y3, cw - 40, cy_max - 26, self.f_sm, 22)
             y3 += 6
 
-        draw.text((18, cy_max - 24), "Hold RGB PTT for Voice Coach / RT Drill  |  2x HOME: Rotate", fill=0, font=self.f_xs)
+        draw.text((18, cy_max - 24), "Hold PTT: Voice | Press Knob: Settings | 2x HOME: Rotate", fill=0, font=self.f_xs)
         return img
 
     def render_lesson_page(self, lesson: LessonData, page_idx: int, orientation: Orientation = "portrait") -> Image.Image:

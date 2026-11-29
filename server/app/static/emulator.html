@@ -720,7 +720,16 @@ document.getElementById("syncOfflineBtn").addEventListener("click", () => withBu
 document.getElementById("offlineToggle").addEventListener("change", (e) => { state.offline = e.target.checked; log(`Mode: ${state.offline ? "OFFLINE" : "ONLINE"}`); fetchScreen(state.screen); });
 document.getElementById("encCW").addEventListener("click", () => { if (state.page + 1 < state.totalPages) { state.page++; fetchScreen(state.screen); } });
 document.getElementById("encCCW").addEventListener("click", () => { if (state.page > 0) { state.page--; fetchScreen(state.screen); } });
-document.getElementById("encPush").addEventListener("click", () => handleSoftkey(0));
+document.getElementById("encPush").addEventListener("click", () => {
+  withBusy("Loading...", async () => {
+    if (state.screen === "home") {
+      state.orientation = "portrait";
+      await fetchScreen("settings");
+    } else {
+      await handleSoftkey(0);
+    }
+  });
+});
 
 // Settings Portal Controls: Wi-Fi scan/save + Profile creation
 document.getElementById("scanWifiBtn").addEventListener("click", () => {
