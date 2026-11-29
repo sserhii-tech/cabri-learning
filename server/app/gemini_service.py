@@ -1,0 +1,259 @@
+import base64
+import math
+import re
+import struct
+import httpx
+from app.models import LessonData, ProgressLog, QuizData, QuizQuestion
+
+
+def extract_quiz_json(text: str) -> QuizData:
+    match = re.search(r"<quiz_json>\s*(\{.*?\})\s*</quiz_json>", text, flags=re.DOTALL)
+    raw = match.group(1) if match else text.strip()
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.DOTALL)
+    return QuizData.model_validate_json(raw)
+
+
+def paginate_markdown(markdown: str, max_chars: int = 760) -> list[str]:
+    blocks = [b.strip() for b in re.split(r"\n{2,}", markdown.strip()) if b.strip()]
+    if not blocks:
+        return ["No content."]
+    pages: list[str] = []
+    current = ""
+    for block in blocks:
+        candidate = f"{current}\n\n{block}".strip() if current else block
+        if len(candidate) <= max_chars or not current:
+            current = candidate
+        else:
+            pages.append(current)
+            current = block
+    if current:
+        pages.append(current)
+    return pages
+
+
+def resample_pcm16_mono(pcm: bytes, src_rate: int, dst_rate: int = 16000) -> bytes:
+    if src_rate == dst_rate or len(pcm) < 4:
+        return pcm
+    count = len(pcm) // 2
+    samples = struct.unpack(f"<{count}h", pcm[: count * 2])
+    out_count = max(1, int(round(count * dst_rate / src_rate)))
+    ratio = (count - 1) / max(1, out_count - 1)
+    out = []
+    for i in range(out_count):
+        pos = i * ratio
+        idx = int(pos)
+        frac = pos - idx
+        s0 = samples[idx]
+        s1 = samples[min(idx + 1, count - 1)]
+        val = int(round(s0 + (s1 - s0) * frac))
+        out.append(max(-32768, min(32767, val)))
+    return struct.pack(f"<{len(out)}h", *out)
+
+
+def generate_tone_pcm16(freq_hz: float = 660.0, duration_s: float = 0.25, sample_rate: int = 16000) -> bytes:
+    n = int(sample_rate * duration_s)
+    amp = 8000
+    samples = [int(amp * math.sin(2.0 * math.pi * freq_hz * i / sample_rate)) for i in range(n)]
+    return struct.pack(f"<{n}h", *samples)
+
+
+def _mock_quiz(day: int, count: int) -> QuizData:
+    bank = [
+        QuizQuestion(
+            id=1,
+            stem="Lowering collective on the Cabri G2 requires which anti-torque input?",
+            options={"A": "Right pedal", "B": "Left pedal", "C": "No pedal change", "D": "Forward cyclic only"},
+            correct="B",
+            explanation="Cabri G2 has a clockwise main rotor: collective DOWN = LEFT pedal; collective UP = RIGHT pedal.",
+            concept="Pedal direction on power reduction",
+        ),
+        QuizQuestion(
+            id=2,
+            stem="What is the Cabri G2 Power-Off VNE vs. Best Glide airspeed?",
+            options={"A": "130 / 70 KIAS", "B": "110 / 80 KIAS", "C": "100 / 50 KIAS", "D": "120 / 60 KIAS"},
+            correct="B",
+            explanation="Power-Off VNE is 110 KIAS and Best Glide / Best Range is 80 KIAS.",
+            concept="Power-Off VNE (110 KIAS) vs. Best Glide (80 KIAS)",
+        ),
+        QuizQuestion(
+            id=3,
+            stem="At Lelystad (EHLE), which circuit direction is flown when Runway 23 is active?",
+            options={"A": "Left-Hand (north)", "B": "Right-Hand (south)", "C": "Left-Hand (south)", "D": "Straight-in only"},
+            correct="B",
+            explanation="EHLE keeps helicopter circuits on the south side: RWY 23 = Right-Hand, RWY 05 = Left-Hand.",
+            concept="EHLE circuit directions (RWY 23 RH / RWY 05 LH)",
+        ),
+        QuizQuestion(
+            id=4,
+            stem="What is the Cabri G2 nominal power-on rotor RPM (NR) green arc?",
+            options={"A": "470 - 510 RPM", "B": "515 - 540 RPM", "C": "550 - 590 RPM", "D": "380 - 420 RPM"},
+            correct="B",
+            explanation="Power-on NR green arc is 515 to 540 RPM (governed ~530 RPM).",
+            concept="Cabri G2 NR green arc (515-540 RPM)",
+        ),
+    ]
+    questions = []
+    for i in range(count):
+        base = bank[i % len(bank)]
+        questions.append(base.model_copy(update={"id": i + 1}))
+    return QuizData(topic=f"Day {day}: Cabri G2 & EHLE Drill ({count}Q)", questions=questions)
+
+
+class GeminiCoachService:
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        tts_model: str,
+        allow_mock: bool = True,
+        client: httpx.AsyncClient | None = None,
+    ):
+        self.api_key = api_key
+        self.model = model
+        self.tts_model = tts_model
+        self.allow_mock = allow_mock
+        self._client = client
+
+    def _build_system_prompt(self, instructions: str, progress: ProgressLog) -> str:
+        return (
+            f"{instructions}\n\n"
+            f"## Current Progress JSON\n```json\n{progress.model_dump_json(indent=2)}\n```\n"
+            f"Keep formatting concise and clean for an 800x480 e-ink aviation kneeboard."
+        )
+
+    async def _call_gemini(
+        self,
+        parts: list[dict],
+        system_text: str,
+        model_override: str | None = None,
+        extra_gen_config: dict | None = None,
+    ) -> dict:
+        model = model_override or self.model
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.api_key}"
+        payload: dict = {
+            "contents": [{"role": "user", "parts": parts}],
+        }
+        if system_text:
+            payload["systemInstruction"] = {"parts": [{"text": system_text}]}
+        if extra_gen_config:
+            payload["generationConfig"] = extra_gen_config
+
+        if self._client is not None:
+            resp = await self._client.post(url, json=payload, timeout=45.0)
+        else:
+            async with httpx.AsyncClient(timeout=45.0) as client:
+                resp = await client.post(url, json=payload)
+        resp.raise_for_status()
+        return resp.json()
+
+    @staticmethod
+    def _extract_parts(data: dict) -> list[dict]:
+        candidates = data.get("candidates") or [{}]
+        return candidates[0].get("content", {}).get("parts", [])
+
+    @classmethod
+    def _extract_text(cls, data: dict) -> str:
+        parts = cls._extract_parts(data)
+        return "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
+
+    async def generate_lesson(self, progress: ProgressLog, instructions: str) -> LessonData:
+        if not self.api_key and self.allow_mock:
+            md = (
+                f"# Day {progress.next_day}: Approaches & Crosswind Precision\n\n"
+                "## 1. Ground Study (30-45 min)\n"
+                "- Review Cabri POH Sec. 4 & FAA Ch. 9 steep (~15 deg) vs shallow (~6 deg) approaches.\n"
+                "- Weak-spot refresher: collective controls glide angle; cyclic controls closure rate.\n"
+                "- Power reduction = LEFT pedal; losing ETL on final (<16 kt) = aft cyclic + up-collective + RIGHT pedal.\n\n"
+                "## 2. Key Numbers & Verbal Flow\n"
+                "- NR Green Arc: 515-540 RPM | VY: 50 KIAS | Best Glide: 80 KIAS | Power-Off VNE: 110 KIAS.\n"
+                "- Out-loud flow: Spot fixed -> Decel through 20 kt -> Anticipate ETL sink -> Right pedal + collective -> Hover 3 ft.\n\n"
+                "## 3. MSFS Exercise at EHLE\n"
+                "- Setup: EHLE RWY 23 (RH south-side circuit), 70 KIAS @ 500 ft AMSL, wind 320/10 kt.\n"
+                "- Radio (Tower 135.180): 'Lelystad Tower, PH-G2, right downwind Runway 23, full stop.'\n"
+                "- Drill: 3x steep approaches to helipad + 90-deg right-crosswind hover (left pedal + right cyclic)."
+            )
+            return LessonData(day=progress.next_day, title=f"Day {progress.next_day} Prep", markdown=md, pages=paginate_markdown(md))
+
+        data = await self._call_gemini([{"text": "new day"}], self._build_system_prompt(instructions, progress))
+        md = self._extract_text(data)
+        first_line = md.splitlines()[0].lstrip("# ").strip() if md else f"Day {progress.next_day}"
+        return LessonData(day=progress.next_day, title=first_line[:48], markdown=md, pages=paginate_markdown(md))
+
+    async def generate_quiz(self, progress: ProgressLog, instructions: str, count: int = 10) -> QuizData:
+        if not self.api_key and self.allow_mock:
+            return _mock_quiz(progress.next_day, count)
+
+        sys_prompt = self._build_system_prompt(instructions, progress)
+        prompt = f"quiz me: {count} questions"
+        last_err: Exception | None = None
+        for attempt in range(2):
+            if attempt == 1:
+                prompt = (
+                    f"quiz me: {count} questions. Return ONLY valid JSON wrapped in <quiz_json>...</quiz_json> "
+                    "with keys topic and questions[{id,stem,options:{A,B,C,D},correct,explanation,concept}]."
+                )
+            data = await self._call_gemini([{"text": prompt}], sys_prompt)
+            try:
+                return extract_quiz_json(self._extract_text(data))
+            except Exception as err:
+                last_err = err
+        raise ValueError(f"Gemini returned invalid quiz JSON after retry: {last_err}")
+
+    async def answer_voice_ptt(
+        self,
+        wav_bytes: bytes,
+        mode: str,
+        progress: ProgressLog,
+        instructions: str,
+    ) -> tuple[str, list[str]]:
+        if not self.api_key and self.allow_mock:
+            if mode == "rt_drill":
+                reply = (
+                    "## EHLE Tower Readback (135.180)\n"
+                    "'PH-G2, Lelystad Tower, roger, join right-hand downwind Runway 23, report final, QNH 1018.'\n\n"
+                    "## Phraseology Tip\n"
+                    "- Good callsign & position. Always include QNH readback and south-side circuit direction."
+                )
+            else:
+                reply = (
+                    "## Coach Debrief\n"
+                    "- Drift on pickup is classic Cabri leftward translating tendency (Fenestron thrust).\n"
+                    "- Pre-apply slight right cyclic (right-skid-low) and smooth right pedal as you raise collective."
+                )
+            return reply, paginate_markdown(reply)
+
+        mode_hint = (
+            "The student is practicing an EASA/Dutch Lelystad (EHLE) radio call. "
+            "Respond first with a realistic ATC readback, then 2 concise bullet coaching tips."
+            if mode == "rt_drill"
+            else "Listen to the student pilot's question or MSFS debrief and reply concisely for an e-ink screen."
+        )
+        parts = [
+            {"text": mode_hint},
+            {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav_bytes).decode("ascii")}},
+        ]
+        data = await self._call_gemini(parts, self._build_system_prompt(instructions, progress))
+        text = self._extract_text(data)
+        return text, paginate_markdown(text)
+
+    async def synthesize_pcm16(self, text: str) -> bytes:
+        if not self.api_key:
+            return generate_tone_pcm16(660.0, 0.35, 16000)
+        try:
+            data = await self._call_gemini(
+                [{"text": f"Read aloud clearly as an aviation flight instructor / ATC controller: {text[:900]}"}],
+                system_text="",
+                model_override=self.tts_model,
+                extra_gen_config={"responseModalities": ["AUDIO"]},
+            )
+            for part in self._extract_parts(data):
+                inline = part.get("inlineData")
+                if inline and inline.get("data"):
+                    raw_pcm = base64.b64decode(inline["data"])
+                    mime = inline.get("mimeType", "")
+                    rate_m = re.search(r"rate=(\d+)", mime)
+                    src_rate = int(rate_m.group(1)) if rate_m else 24000
+                    return resample_pcm16_mono(raw_pcm, src_rate=src_rate, dst_rate=16000)
+        except Exception:
+            pass
+        return generate_tone_pcm16(520.0, 0.25, 16000)
