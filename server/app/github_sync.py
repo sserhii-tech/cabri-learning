@@ -17,20 +17,22 @@ def merge_progress(local: ProgressLog, remote: ProgressLog) -> ProgressLog:
             seen_quizzes.add(key)
             merged_quizzes.append(item)
 
-    merged_spots: list[str] = []
-    seen_spots: set[str] = set()
+    ordered_spots: dict[str, str] = {}
     for spot in [*remote.weak_spots_to_drill, *local.weak_spots_to_drill]:
         norm = spot.strip()
-        if norm and norm.lower() not in seen_spots:
-            seen_spots.add(norm.lower())
-            merged_spots.append(norm)
+        if not norm:
+            continue
+        key = norm.lower()
+        ordered_spots.pop(key, None)
+        ordered_spots[key] = norm
+    merged_spots = list(ordered_spots.values())[-12:]
 
     return ProgressLog(
         completed_days=completed,
         next_day=next_day,
         study_time_cet=local.study_time_cet or remote.study_time_cet,
         quiz_history=merged_quizzes,
-        weak_spots_to_drill=merged_spots[:12],
+        weak_spots_to_drill=merged_spots,
     )
 
 

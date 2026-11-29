@@ -90,6 +90,6 @@ def test_offline_packer_hashes_manifest_persistence_and_caps_quizzes(tmp_path: P
     assert loaded == manifest
 
     # Safety checks on get_asset_bytes
-    for bad_name in ["../secrets.txt", "sub/quiz_0.json", "QUIZ_0.json", "missing_asset.epd"]:
+    for bad_name in ["../secrets.txt", "sub/quiz_0.json", "QUIZ_0.json", "missing_asset.epd", "quiz_0.json\n"]:
         with pytest.raises(FileNotFoundError):
             packer.get_asset_bytes(bad_name)

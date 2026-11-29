@@ -7,7 +7,7 @@ from app.models import LessonData, ProgressLog, QuizData, QuizQuestion
 
 
 def extract_quiz_json(text: str) -> QuizData:
-    match = re.search(r"<quiz_json>\s*(\{.*?\})\s*</quiz_json>", text, flags=re.DOTALL)
+    match = re.search(r"<quiz_json>(.*?)</quiz_json>", text, flags=re.DOTALL)
     raw = match.group(1) if match else text.strip()
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.DOTALL)
     return QuizData.model_validate_json(raw)
@@ -129,7 +129,8 @@ class GeminiCoachService:
         extra_gen_config: dict | None = None,
     ) -> dict:
         model = model_override or self.model
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={self.api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        headers = {"x-goog-api-key": self.api_key} if self.api_key else {}
         payload: dict = {
             "contents": [{"role": "user", "parts": parts}],
         }
@@ -139,17 +140,18 @@ class GeminiCoachService:
             payload["generationConfig"] = extra_gen_config
 
         if self._client is not None:
-            resp = await self._client.post(url, json=payload, timeout=45.0)
+            resp = await self._client.post(url, json=payload, headers=headers, timeout=45.0)
         else:
             async with httpx.AsyncClient(timeout=45.0) as client:
-                resp = await client.post(url, json=payload)
+                resp = await client.post(url, json=payload, headers=headers)
         resp.raise_for_status()
         return resp.json()
 
     @staticmethod
     def _extract_parts(data: dict) -> list[dict]:
         candidates = data.get("candidates") or [{}]
-        return candidates[0].get("content", {}).get("parts", [])
+        first = candidates[0] or {}
+        return (first.get("content") or {}).get("parts") or []
 
     @classmethod
     def _extract_text(cls, data: dict) -> str:

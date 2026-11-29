@@ -16,7 +16,7 @@ from app.models import (
 )
 from app.renderer import EinkRenderer
 
-SAFE_ASSET_RE = re.compile(r"^[a-z0-9_]+\.(epd|json)$")
+SAFE_ASSET_RE = re.compile(r"^[a-z0-9_]+\.(epd|json)\Z")
 
 
 class OfflinePacker:
@@ -133,7 +133,7 @@ class OfflinePacker:
 
     def get_asset_bytes(self, name: str) -> bytes:
         """Validate asset filename safely and return raw asset bytes, or raise FileNotFoundError."""
-        if not SAFE_ASSET_RE.match(name):
+        if not SAFE_ASSET_RE.fullmatch(name):
             raise FileNotFoundError(name)
         path = self.bundle_dir / name
         if not path.exists():

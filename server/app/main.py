@@ -191,13 +191,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         wx = await weather_svc.get_weather()
 
         if screen_id == "home":
-            return renderer.render_home(progress, wx, orientation, online=online, battery_pct=battery), "1bit", 1, ""
+            return renderer.render_home(progress, wx, orientation, online=online, battery_pct=battery), orientation, "1bit", 1, ""
         if screen_id == "lesson":
             lesson: LessonData | None = state["lesson"]
             if lesson is None or lesson.day != progress.next_day:
                 lesson = await gemini.generate_lesson(progress, instructions)
                 state["lesson"] = lesson
-            return renderer.render_lesson_page(lesson, page, orientation), "1bit", len(lesson.pages), ""
+            return renderer.render_lesson_page(lesson, page, orientation), orientation, "1bit", len(lesson.pages), ""
         if screen_id == "quiz_q":
             quiz: QuizData | None = state["quizzes"].get(quiz_id)
             if not quiz:
@@ -206,6 +206,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             selected = chosen.upper() if chosen else None
             return (
                 renderer.render_quiz_question(quiz, idx, orientation, selected_opt=selected),
+                orientation,
                 "1bit",
                 len(quiz.questions),
                 "",
@@ -216,26 +217,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(status_code=404, detail="Quiz not found")
             idx = max(0, min(page, len(quiz.questions) - 1))
             choice = chosen.upper() if chosen else "A"
-            return renderer.render_quiz_explanation(quiz, idx, choice, orientation), "1bit", len(quiz.questions), ""
+            return renderer.render_quiz_explanation(quiz, idx, choice, orientation), orientation, "1bit", len(quiz.questions), ""
         if screen_id == "ptt":
             rep = state["ptt_replies"].get(reply_id)
             if not rep:
                 raise HTTPException(status_code=404, detail="PTT reply not found")
             pages = rep["pages"]
             idx = max(0, min(page, len(pages) - 1))
-            return renderer.render_ptt_reply(rep["title"], pages[idx], idx, len(pages), orientation), "1bit", len(pages), rep["audio_id"]
+            return (
+                renderer.render_ptt_reply(rep["title"], pages[idx], idx, len(pages), orientation),
+                orientation,
+                "1bit",
+                len(pages),
+                rep["audio_id"],
+            )
         if screen_id == "ehle_atis":
-            return renderer.render_ehle_atis(wx, orientation), "1bit", 1, ""
+            return renderer.render_ehle_atis(wx, orientation), orientation, "1bit", 1, ""
         if screen_id == "ehle_circuit":
-            return renderer.render_ehle_circuit_diagram(wx, orientation), "4gray", 1, ""
+            return renderer.render_ehle_circuit_diagram(wx, orientation), orientation, "4gray", 1, ""
         if screen_id == "cabri_limits":
-            return renderer.render_cabri_limits(orientation), "1bit", 1, ""
+            return renderer.render_cabri_limits(orientation), orientation, "1bit", 1, ""
         if screen_id == "cabri_flows":
-            return renderer.render_cabri_flows(orientation), "1bit", 1, ""
+            return renderer.render_cabri_flows(orientation), orientation, "1bit", 1, ""
         if screen_id == "weak_spots":
-            return renderer.render_weak_spots(progress, orientation), "1bit", 1, ""
+            return renderer.render_weak_spots(progress, orientation), orientation, "1bit", 1, ""
         if screen_id == "idle":
-            return renderer.render_idle_dashboard(progress, wx, battery), "4gray", 1, ""
+            return renderer.render_idle_dashboard(progress, wx, battery), "landscape", "4gray", 1, ""
         raise HTTPException(status_code=404, detail=f"Unknown screen_id: {screen_id}")
 
     @app.get("/api/v1/screen/{screen_id}", dependencies=[Depends(require_token)])
@@ -249,10 +256,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         battery: int = 100,
         online: bool = True,
     ):
-        img, fmt, total_pages, audio_id = await _render_screen_image(
+        img, actual_orientation, fmt, total_pages, audio_id = await _render_screen_image(
             screen_id, orientation, page, quiz_id, chosen, reply_id, battery, online
         )
-        return _frame_response(img, orientation, fmt, total_pages=total_pages, audio_id=audio_id)
+        return _frame_response(img, actual_orientation, fmt, total_pages=total_pages, audio_id=audio_id)
 
     @app.get("/api/v1/offline/manifest", dependencies=[Depends(require_token)])
     async def offline_manifest(rebuild: bool = False):
@@ -260,8 +267,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if man is None:
             progress, instructions = await _get_context()
             wx = await weather_svc.get_weather()
-            lesson = state["lesson"] or await gemini.generate_lesson(progress, instructions)
-            state["lesson"] = lesson
+            lesson: LessonData | None = state["lesson"]
+            if lesson is None or lesson.day != progress.next_day:
+                lesson = await gemini.generate_lesson(progress, instructions)
+                state["lesson"] = lesson
             q1 = await gemini.generate_quiz(progress, instructions, count=10)
             q2 = await gemini.generate_quiz(progress, instructions, count=10)
             man = packer.build_bundle(progress, wx, lesson, [q1, q2])
@@ -278,7 +287,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/debug/preview/{screen_id}")
     async def debug_preview(screen_id: str, orientation: Orientation = "portrait", page: int = 0):
-        img, _, _, _ = await _render_screen_image(screen_id, orientation, page, "", "", "", 95, True)
+        img, _, _, _, _ = await _render_screen_image(screen_id, orientation, page, "", "", "", 95, True)
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return Response(content=buf.getvalue(), media_type="image/png")

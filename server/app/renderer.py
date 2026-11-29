@@ -285,14 +285,22 @@ class EinkRenderer:
         """Render the live/cached EHLE weather and ATIS frequency card."""
         img, draw, w, h = self._canvas(orientation)
         tag = f"CACHED {weather.observed_utc}" if weather.cached else weather.observed_utc
-        y = self._draw_header(draw, w, "EHLE LIVE WEATHER & ATIS", tag)
+        header_title = "EHLE WEATHER & ATIS" if orientation == "portrait" else "EHLE LIVE WEATHER & ATIS"
+        y = self._draw_header(draw, w, header_title, tag)
         cw, cy_max = self._draw_softkeys(draw, w, h, orientation, ["Play ATIS", "Refresh", "Circuit", "Home"])
 
-        draw.rounded_rectangle([14, y + 8, cw - 14, y + 108], radius=8, fill=0)
-        draw.text((28, y + 18), f"ACTIVE RWY {weather.active_rwy}  ({weather.circuit_dir} SOUTH CIRCUIT)", fill=255, font=self.f_b_lg)
-        draw.text((28, y + 60), "ATIS 120.730   DEL 123.680   TWR 135.180   ELEV -13 FT", fill=255, font=self.f_mono)
+        if orientation == "portrait":
+            draw.rounded_rectangle([14, y + 8, cw - 14, y + 118], radius=8, fill=0)
+            draw.text((24, y + 16), f"ACTIVE RWY {weather.active_rwy} ({weather.circuit_dir} SOUTH)", fill=255, font=self.f_b_md)
+            draw.text((24, y + 50), "ATIS 120.730  |  DEL 123.680", fill=255, font=self.f_mono)
+            draw.text((24, y + 78), "TWR 135.180   |  ELEV -13 FT", fill=255, font=self.f_mono)
+            y2 = y + 132
+        else:
+            draw.rounded_rectangle([14, y + 8, cw - 14, y + 108], radius=8, fill=0)
+            draw.text((28, y + 18), f"ACTIVE RWY {weather.active_rwy}  ({weather.circuit_dir} SOUTH CIRCUIT)", fill=255, font=self.f_b_lg)
+            draw.text((28, y + 60), "ATIS 120.730   DEL 123.680   TWR 135.180   ELEV -13 FT", fill=255, font=self.f_mono)
+            y2 = y + 124
 
-        y2 = y + 124
         gust_suffix = f" G{weather.wind_gust_kt}" if weather.wind_gust_kt else ""
         cols = [
             ("WIND", f"{_format_wind_dir(weather.wind_dir_deg)} / {weather.wind_speed_kt}kt{gust_suffix}"),
@@ -300,15 +308,32 @@ class EinkRenderer:
             ("QNH / DA", f"QNH {weather.qnh_hpa}  |  DA {weather.density_altitude_ft} ft"),
             ("TEMP / VIS", f"{weather.temp_c}/{weather.dewpoint_c}°C  |  {weather.visibility_str}"),
         ]
+        val_x = 152 if orientation == "portrait" else 168
+        val_font = self.f_sm if orientation == "portrait" else self.f_mono
         for label, val in cols:
             draw.text((20, y2), f"{label}:", fill=0, font=self.f_b_sm)
-            draw.text((168, y2), val, fill=0, font=self.f_mono)
+            draw.text((val_x, y2), val, fill=0, font=val_font)
             y2 += 34
 
         if weather.hover_wind_warning:
-            draw.rectangle([16, y2 + 4, cw - 16, y2 + 40], fill=0)
-            draw.text((28, y2 + 12), "CAUTION: HIGH WIND — CHECK CABRI 35 KT HOVER LIMIT", fill=255, font=self.f_b_sm)
-            y2 += 48
+            if orientation == "portrait":
+                draw.rectangle([16, y2 + 4, cw - 16, y2 + 64], fill=0)
+                self._draw_wrapped(
+                    draw,
+                    "CAUTION: HIGH WIND — CHECK CABRI 35 KT HOVER LIMIT",
+                    24,
+                    y2 + 12,
+                    cw - 48,
+                    y2 + 60,
+                    self.f_b_sm,
+                    22,
+                    fill=255,
+                )
+                y2 += 72
+            else:
+                draw.rectangle([16, y2 + 4, cw - 16, y2 + 40], fill=0)
+                draw.text((28, y2 + 12), "CAUTION: HIGH WIND — CHECK CABRI 35 KT HOVER LIMIT", fill=255, font=self.f_b_sm)
+                y2 += 48
 
         draw.line([16, y2 + 6, cw - 16, y2 + 6], fill=0, width=1)
         self._draw_wrapped(draw, f"RAW METAR: {weather.metar_raw}", 18, y2 + 16, cw - 36, cy_max - 10, self.f_sm, 22)
@@ -398,7 +423,7 @@ class EinkRenderer:
                 break
             draw.text((18, row_y), k, fill=0, font=self.f_b_sm)
             draw.text((195, row_y), v, fill=0, font=self.f_sm)
-            draw.line([16, row_y + 28, cw - 16, row_y + 28], fill=190, width=1)
+            draw.line([16, row_y + 28, cw - 16, row_y + 28], fill=0, width=1)
             row_y += 34
         return img
 

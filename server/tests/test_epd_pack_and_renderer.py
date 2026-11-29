@@ -110,3 +110,23 @@ def test_renderer_produces_valid_frames_for_all_screens():
         raw = renderer.encode(img, orient, fmt)
         expected_len = FRAME_BYTES_1BIT if fmt == "1bit" else FRAME_BYTES_4GRAY
         assert len(raw) == expected_len
+
+
+def test_cabri_limits_dividers_survive_1bit_and_ehle_atis_portrait_packs_cleanly():
+    renderer = EinkRenderer()
+    limits_img = renderer.render_cabri_limits("landscape")
+    packed = pack_1bit(limits_img)
+    assert len(packed) == FRAME_BYTES_1BIT == 48000
+    restored = unpack_1bit(packed)
+    # First row separator line is drawn at y = 54 + 8 + 28 = 90 from x=16..cw-16 (cw=664)
+    divider_black_pixels = sum(1 for x in range(20, 640) if restored.getpixel((x, 90)) == 0)
+    assert divider_black_pixels > 500
+
+    high_wind = parse_ehle_metar("EHLE 291325Z 24028G36KT 9999 FEW025 14/07 Q1018", cached=True)
+    atis_portrait = renderer.render_ehle_atis(high_wind, "portrait")
+    assert atis_portrait.size == (480, 800)
+    # Right margin beyond the outer card border (x >= 472) should remain clean white below header
+    right_margin_dark = sum(1 for y in range(60, 720) for x in range(472, 480) if atis_portrait.getpixel((x, y)) < 128)
+    assert right_margin_dark == 0
+    raw_atis = renderer.encode(atis_portrait, "portrait", "1bit")
+    assert len(raw_atis) == FRAME_BYTES_1BIT == 48000

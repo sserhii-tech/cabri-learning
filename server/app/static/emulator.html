@@ -180,11 +180,13 @@ async function fetchScreen(screenId, extra = {}) {
   const resp = await fetch(`/api/v1/screen/${screenId}?${params}`, { headers: authHeaders() });
   if (!resp.ok) { log(`Screen error ${resp.status}`); return; }
   const fmt = resp.headers.get("X-Pixel-Format") || "1bit";
+  const actualOrient = resp.headers.get("X-Orientation") || state.orientation;
+  state.orientation = actualOrient;
   state.totalPages = parseInt(resp.headers.get("X-Total-Pages") || "1", 10);
   state.audioId = resp.headers.get("X-Audio-Id") || "";
   const buf = new Uint8Array(await resp.arrayBuffer());
-  renderPackedEpd(buf, fmt, state.orientation);
-  log(`Rendered ${screenId} (${state.orientation}, ${fmt}, ${buf.length}B, page ${state.page + 1}/${state.totalPages})`);
+  renderPackedEpd(buf, fmt, actualOrient);
+  log(`Rendered ${screenId} (${actualOrient}, ${fmt}, ${buf.length}B, page ${state.page + 1}/${state.totalPages})`);
 }
 
 function renderOfflineScreen(screenId) {
@@ -394,13 +396,19 @@ document.getElementById("encCCW").addEventListener("click", () => { if (state.pa
 document.getElementById("encPush").addEventListener("click", () => handleSoftkey(0));
 
 // Real browser mic -> 16kHz WAV PTT upload
-let mediaRec = null, chunks = [];
+let mediaRec = null, chunks = [], pttKeyed = false;
 async function startPtt() {
   if (state.offline) { log("Wi-Fi required for live PTT coach."); return; }
+  if (pttKeyed) return;
+  pttKeyed = true;
   pttBtn.classList.add("recording");
   log("PTT keyed — listening...");
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (!pttKeyed) {
+      stream.getTracks().forEach(t => t.stop());
+      return;
+    }
     chunks = [];
     mediaRec = new MediaRecorder(stream);
     mediaRec.ondataavailable = (e) => chunks.push(e.data);
@@ -410,13 +418,16 @@ async function startPtt() {
   }
 }
 async function stopPtt() {
+  pttKeyed = false;
   if (!pttBtn.classList.contains("recording")) return;
   pttBtn.classList.remove("recording");
   pttBtn.classList.add("thinking");
   let wavBytes = new Uint8Array([82,73,70,70,36,0,0,0,87,65,86,69,102,109,116,32,16,0,0,0,1,0,1,0,128,62,0,0,0,125,0,0,2,0,16,0,100,97,116,97,0,0,0,0]);
   if (mediaRec && mediaRec.state !== "inactive") {
-    await new Promise((res) => { mediaRec.onstop = res; mediaRec.stop(); });
-    mediaRec.stream.getTracks().forEach(t => t.stop());
+    const rec = mediaRec;
+    mediaRec = null;
+    await new Promise((res) => { rec.onstop = res; rec.stop(); });
+    rec.stream.getTracks().forEach(t => t.stop());
     try {
       const rawBuf = await new Blob(chunks).arrayBuffer();
       const actx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });

@@ -60,6 +60,27 @@ def test_merge_progress_unions_days_and_dedupes_quizzes():
     assert merged.weak_spots_to_drill == ["Spot A", "Spot B", "Spot C"]
 
 
+def test_merge_progress_retains_newest_weak_spots_when_exceeding_cap():
+    remote_spots = [f"Remote {i}" for i in range(1, 13)]
+    remote = ProgressLog(completed_days=[1, 2], next_day=3, weak_spots_to_drill=remote_spots)
+    local = ProgressLog(completed_days=[1, 2], next_day=3, weak_spots_to_drill=["New Miss 1", "New Miss 2"])
+
+    merged = merge_progress(local, remote)
+    assert len(merged.weak_spots_to_drill) == 12
+    assert merged.weak_spots_to_drill[-2:] == ["New Miss 1", "New Miss 2"]
+    assert "Remote 1" not in merged.weak_spots_to_drill
+    assert "Remote 2" not in merged.weak_spots_to_drill
+    assert merged.weak_spots_to_drill[0] == "Remote 3"
+
+    # Re-missing an older remote spot refreshes it to the tail instead of letting it be evicted
+    local_remiss = ProgressLog(completed_days=[1, 2], next_day=3, weak_spots_to_drill=["Remote 1", "New Miss 3"])
+    merged2 = merge_progress(local_remiss, remote)
+    assert len(merged2.weak_spots_to_drill) == 12
+    assert merged2.weak_spots_to_drill[-2:] == ["Remote 1", "New Miss 3"]
+    assert "Remote 2" not in merged2.weak_spots_to_drill
+    assert merged2.weak_spots_to_drill[0] == "Remote 3"
+
+
 async def test_github_sync_pull_merge_push(tmp_path: Path):
     remote_progress = {
         "completed_days": [1, 2, 3, 4, 5],
@@ -152,6 +173,38 @@ async def test_upstream_sync_zero_cache_network_error_returns_fallback(tmp_path:
     assert progress.completed_days == [1, 2, 3, 4, 5]
     assert progress.next_day == 6
     assert instructions == FALLBACK_INSTRUCTIONS
+
+
+async def test_upstream_sync_corrupt_disk_cache_falls_back_to_default(tmp_path: Path):
+    cache_file = tmp_path / "upstream_data.js"
+    cache_file.write_text("<html>not valid data.js</html>", encoding="utf-8")
+
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail_handler)) as client:
+        svc = UpstreamSyncService("owner/repo", tmp_path, client=client)
+        progress, instructions = await svc.get_instructions_and_default(force_refresh=False)
+
+    assert progress.completed_days == [1, 2, 3, 4, 5]
+    assert progress.next_day == 6
+    assert instructions == FALLBACK_INSTRUCTIONS
+
+
+async def test_upstream_sync_unparseable_live_fetch_preserves_valid_disk_cache(tmp_path: Path):
+    cache_file = tmp_path / "upstream_data.js"
+    cache_file.write_text(SAMPLE_DATA_JS, encoding="utf-8")
+
+    def bad_live_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="corrupted live response")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(bad_live_handler)) as client:
+        svc = UpstreamSyncService("owner/repo", tmp_path, client=client)
+        progress, instructions = await svc.get_instructions_and_default(force_refresh=True)
+
+    assert progress.next_day == 4
+    assert "# Cabri G2 Coach" in instructions
+    assert cache_file.read_text(encoding="utf-8") == SAMPLE_DATA_JS
 
 
 async def test_github_sync_pull_progress_merges_and_saves_local(tmp_path: Path):

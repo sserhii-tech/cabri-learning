@@ -50,7 +50,6 @@ class UpstreamSyncService:
 
     async def get_instructions_and_default(self, force_refresh: bool = False) -> tuple[ProgressLog, str]:
         url = f"https://raw.githubusercontent.com/{self.repo}/main/data.js"
-        raw_js: str | None = None
         if force_refresh or not self.cache_file.exists():
             try:
                 if self._client is not None:
@@ -59,15 +58,17 @@ class UpstreamSyncService:
                     async with httpx.AsyncClient(timeout=10.0) as client:
                         resp = await client.get(url)
                 if resp.status_code == 200:
-                    raw_js = resp.text
+                    parsed = parse_data_js(resp.text)
                     self.cache_file.parent.mkdir(parents=True, exist_ok=True)
-                    self.cache_file.write_text(raw_js, encoding="utf-8")
-            except httpx.HTTPError:
-                raw_js = None
+                    self.cache_file.write_text(resp.text, encoding="utf-8")
+                    return parsed
+            except (httpx.HTTPError, ValueError, KeyError):
+                pass
 
-        if raw_js is None and self.cache_file.exists():
-            raw_js = self.cache_file.read_text(encoding="utf-8")
+        if self.cache_file.exists():
+            try:
+                return parse_data_js(self.cache_file.read_text(encoding="utf-8"))
+            except (ValueError, KeyError):
+                pass
 
-        if raw_js is not None:
-            return parse_data_js(raw_js)
         return ProgressLog(completed_days=[1, 2, 3, 4, 5], next_day=6), FALLBACK_INSTRUCTIONS

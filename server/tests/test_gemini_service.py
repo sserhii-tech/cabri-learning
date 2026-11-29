@@ -59,6 +59,56 @@ def test_extract_quiz_json_handles_fenced_and_rejects_invalid():
         extract_quiz_json('{"topic": "Broken", "questions": []}')
 
 
+def test_extract_quiz_json_handles_fences_inside_tags():
+    text = """Here you go:
+<quiz_json>
+```json
+{
+  "topic": "Day 7: Hover",
+  "questions": [
+    {
+      "id": 1,
+      "stem": "Hover pedal on collective UP?",
+      "options": {"A": "Left", "B": "Right", "C": "None", "D": "Aft"},
+      "correct": "B",
+      "explanation": "Clockwise main rotor requires right pedal on collective up.",
+      "concept": "Pedal direction on power increase"
+    }
+  ]
+}
+```
+</quiz_json>
+"""
+    quiz = extract_quiz_json(text)
+    assert quiz.topic == "Day 7: Hover"
+    assert quiz.questions[0].correct == "B"
+
+
+def test_extract_parts_and_text_guard_safety_null_content():
+    assert GeminiCoachService._extract_parts({"candidates": [{"content": None, "finishReason": "SAFETY"}]}) == []
+    assert GeminiCoachService._extract_text({"candidates": [{"content": None, "finishReason": "SAFETY"}]}) == ""
+    assert GeminiCoachService._extract_parts({"candidates": [{"content": {"parts": None}}]}) == []
+    assert GeminiCoachService._extract_parts({"candidates": [None]}) == []
+
+
+async def test_call_gemini_sends_api_key_in_header_not_query():
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "# Day 6\nStudy."}]}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        svc = GeminiCoachService(api_key="super-secret-key", model="gemini-test", tts_model="tts-test", allow_mock=False, client=client)
+        lesson = await svc.generate_lesson(ProgressLog(next_day=6), "instructions")
+
+    assert lesson.day == 6
+    assert len(captured) == 1
+    req = captured[0]
+    assert req.headers.get("x-goog-api-key") == "super-secret-key"
+    assert "key=" not in str(req.url)
+
+
 def test_paginate_markdown_splits_long_text_cleanly():
     md = "\n\n".join(f"## Section {i}\n" + ("Cabri G2 hover drill text. " * 15) for i in range(4))
     pages = paginate_markdown(md, max_chars=500)

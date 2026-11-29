@@ -171,3 +171,42 @@ def test_all_screens_error_paths_and_emulator_injection(tmp_path: Path):
     assert "__DEFAULT_TOKEN__" not in emu.text
     assert "async def" not in emu.text
     assert "Rotate 90°" in emu.text
+    assert 'resp.headers.get("X-Orientation")' in emu.text
+    assert "pttKeyed" in emu.text
+
+
+def test_idle_screen_forces_landscape_orientation_header_and_frame(tmp_path: Path):
+    client, headers = _make_client(tmp_path)
+    resp = client.get("/api/v1/screen/idle?orientation=portrait", headers=headers)
+    assert resp.status_code == 200
+    assert resp.headers["X-Orientation"] == "landscape"
+    assert resp.headers["X-Pixel-Format"] == "4gray"
+    assert len(resp.content) == 96000
+
+
+def test_offline_manifest_rebuild_regenerates_lesson_when_day_advances(tmp_path: Path):
+    client, headers = _make_client(tmp_path)
+
+    man1 = client.get("/api/v1/offline/manifest", headers=headers)
+    assert man1.status_code == 200
+    meta1 = client.get("/api/v1/offline/asset/lesson_meta.json", headers=headers).json()
+    initial_day = meta1["day"]
+
+    done = client.post("/api/v1/lesson/complete", json={"day": initial_day}, headers=headers)
+    assert done.status_code == 200
+    assert done.json()["next_day"] == initial_day + 1
+
+    man2 = client.get("/api/v1/offline/manifest?rebuild=true", headers=headers)
+    assert man2.status_code == 200
+    meta2 = client.get("/api/v1/offline/asset/lesson_meta.json", headers=headers).json()
+    assert meta2["day"] == initial_day + 1
+
+    # Also test stale state["lesson"] when progress_log.json advances externally without lesson_complete
+    prog_file = tmp_path / "progress_log.json"
+    prog_data = prog_file.read_text(encoding="utf-8")
+    prog_file.write_text(prog_data.replace(f'"next_day": {initial_day + 1}', f'"next_day": {initial_day + 2}'), encoding="utf-8")
+
+    man3 = client.get("/api/v1/offline/manifest?rebuild=true", headers=headers)
+    assert man3.status_code == 200
+    meta3 = client.get("/api/v1/offline/asset/lesson_meta.json", headers=headers).json()
+    assert meta3["day"] == initial_day + 2

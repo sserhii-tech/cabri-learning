@@ -124,13 +124,18 @@ class EhleWeatherService:
         self.cache_file = cache_dir / "ehle_metar.txt"
         self.cache_seconds = cache_seconds
         self._client = client
-        self._last_fetch: float = 0.0
+        self._last_fetch: float | None = None
         self._cached_raw: str | None = None
 
     async def get_weather(self, force_refresh: bool = False) -> EhleWeather:
         """Return parsed EHLE weather from cache or aviationweather.gov, falling back offline."""
         now = time.monotonic()
-        if not force_refresh and self._cached_raw and (now - self._last_fetch) < self.cache_seconds:
+        if (
+            not force_refresh
+            and self._cached_raw
+            and self._last_fetch is not None
+            and (now - self._last_fetch) < self.cache_seconds
+        ):
             return parse_ehle_metar(self._cached_raw, cached=True)
 
         url = "https://aviationweather.gov/api/data/metar?ids=EHLE&format=json"
@@ -142,7 +147,7 @@ class EhleWeatherService:
                     resp = await client.get(url)
             if resp.status_code == 200:
                 items = resp.json()
-                if isinstance(items, list) and items and items[0].get("rawOb"):
+                if isinstance(items, list) and items and isinstance(items[0], dict) and items[0].get("rawOb"):
                     raw = items[0]["rawOb"]
                     self._cached_raw = raw
                     self._last_fetch = now
