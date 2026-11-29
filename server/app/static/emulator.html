@@ -577,7 +577,7 @@ async function startQuiz(count = 10) {
 
 async function handleSoftkey(idx) {
   if (state.screen === "home") {
-    if (idx === 0) { state.orientation = "portrait"; state.page = 0; if (!state.offline) drawEinkLoadingBanner("Preparing Lesson..."); await fetch(apiUrl("/api/v1/lesson/prepare"), { method:"POST", headers:{...authHeaders(),"Content-Type":"application/json"}, body:"{}" }); await fetchScreen("lesson"); }
+    if (idx === 0) { state.orientation = "portrait"; state.page = 0; if (!state.offline) { drawEinkLoadingBanner("Preparing Lesson..."); await fetch(apiUrl("/api/v1/lesson/prepare"), { method:"POST", headers:{...authHeaders(),"Content-Type":"application/json"}, body:"{}" }); } await fetchScreen("lesson"); }
     if (idx === 1) await startQuiz(10);
     if (idx === 2) { state.orientation = "landscape"; await fetchScreen("ehle_atis"); }
     if (idx === 3) { state.orientation = "landscape"; await fetchScreen("ehle_circuit"); }
@@ -621,6 +621,20 @@ async function handleSoftkey(idx) {
         else { await fetch(apiUrl("/api/v1/quiz/submit"), { method:"POST", headers:{...authHeaders(),"Content-Type":"application/json"}, body: JSON.stringify(payload) }); log(`Submitted quiz score: ${payload.score}`); }
         state.orientation = "portrait"; await fetchScreen("home");
       }
+    }
+    if (idx === 1) {
+      if (state.offline) { log("Wi-Fi required for spoken explanation."); return; }
+      stopPcmAudio();
+      drawEinkLoadingBanner("Synthesizing Audio...");
+      const mySeq = audioPlaybackSeq;
+      const resp = await fetch(
+        apiUrl(`/api/v1/quiz/${encodeURIComponent(state.quizId)}/audio?page=${state.page}&chosen=${encodeURIComponent(state.chosen)}`),
+        { method: "POST", headers: authHeaders() },
+      );
+      if (mySeq !== audioPlaybackSeq) return;
+      if (!resp.ok) { log(`Listen audio error (${resp.status})`); return; }
+      const data = await resp.json();
+      await playPcmAudio(data.audio_id);
     }
     if (idx === 2) { state.orientation = "portrait"; await fetchScreen("weak_spots"); }
     if (idx === 3) { state.orientation = "portrait"; await fetchScreen("home"); }

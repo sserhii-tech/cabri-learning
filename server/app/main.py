@@ -210,6 +210,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "questions": [{"id": q.id, "correct": q.correct, "concept": q.concept} for q in quiz.questions],
         }
 
+    @app.post("/api/v1/quiz/{quiz_id}/audio", dependencies=[Depends(require_token)])
+    async def quiz_explanation_audio(quiz_id: str, page: int = 0, chosen: str = ""):
+        quiz: QuizData | None = state["quizzes"].get(quiz_id)
+        if not quiz:
+            raise HTTPException(status_code=404, detail="Quiz not found")
+        q_idx = max(0, min(page, len(quiz.questions) - 1))
+        q = quiz.questions[q_idx]
+        picked = (chosen or q.correct).upper()
+        audio_id = f"quiz_{quiz_id}_{q_idx}_{picked}"
+        if audio_id not in state["audio_clips"]:
+            verdict = "Correct." if picked == q.correct else f"Incorrect. The correct answer is {q.correct}."
+            spoken = f"{verdict} {q.explanation}"
+            state["audio_clips"][audio_id] = await gemini.synthesize_pcm16(spoken)
+        return {"audio_id": audio_id}
+
     @app.post("/api/v1/quiz/submit", dependencies=[Depends(require_token)])
     async def quiz_submit(req: QuizSubmitRequest, prof: ProfileConfig = Depends(resolve_profile)):
         progress, _ = await _get_context(prof)

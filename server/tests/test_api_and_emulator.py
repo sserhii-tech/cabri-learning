@@ -71,6 +71,10 @@ def test_core_endpoints_and_screen_frames(tmp_path: Path):
     assert qq.status_code == 200 and len(qq.content) == 48000
     qe = client.get(f"/api/v1/screen/quiz_e?quiz_id={qid}&page=0&chosen=B&orientation=portrait", headers=headers)
     assert qe.status_code == 200 and len(qe.content) == 48000
+    qa = client.post(f"/api/v1/quiz/{qid}/audio?page=0&chosen=B", headers=headers)
+    assert qa.status_code == 200 and qa.json()["audio_id"].startswith("quiz_")
+    qa_pcm = client.get(f"/api/v1/audio/{qa.json()['audio_id']}", headers=headers)
+    assert qa_pcm.status_code == 200 and len(qa_pcm.content) > 0 and len(qa_pcm.content) % 2 == 0
     sub = client.post(
         "/api/v1/quiz/submit",
         json={"topic": "Day 6 Drill", "score": "3/4", "missed_concepts": ["ETL blowback"]},
