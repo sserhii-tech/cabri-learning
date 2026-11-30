@@ -3,7 +3,7 @@ import math
 import re
 import struct
 import httpx
-from app.models import LessonData, MsfsFlightDebrief, ProgressLog, QuizData, QuizQuestion
+from app.models import LessonData, MissionEvaluation, MsfsFlightDebrief, ProgressLog, QuizData, QuizQuestion
 
 
 def extract_quiz_json(text: str) -> QuizData:
@@ -129,10 +129,50 @@ def _format_flight_telemetry(flight: MsfsFlightDebrief) -> str:
     return "\n".join(lines)
 
 
-def _mock_flight_coach_reply(flight: MsfsFlightDebrief) -> str:
+def _format_mission_evaluation(evaluation: MissionEvaluation) -> str:
+    """Format an instructor mission evaluation concisely for inclusion in Gemini prompts."""
+    gates = ", ".join(evaluation.gates_hit) if evaluation.gates_hit else "none"
+    lines = [
+        f"- Mission: {evaluation.mission_title} ({evaluation.mission_id}) | RWY {evaluation.rwy} {evaluation.circuit_dir} | Session: {evaluation.session_id}",
+        f"- Verdict: {evaluation.verdict} ({evaluation.score}/100) | Gates hit: {gates} | Completed laps: {evaluation.completed_laps}",
+    ]
+    for chk in evaluation.checks:
+        crit = " [CRITICAL]" if chk.critical and chk.status != "pass" else ""
+        lines.append(f"- [{chk.status.upper()}] {chk.label}: {chk.measured} (target {chk.target}){crit}")
+    if evaluation.failed_weak_spots:
+        lines.append(f"- Mission Weak Spots: {'; '.join(evaluation.failed_weak_spots)}")
+    return "\n".join(lines)
+
+
+def _mock_flight_coach_reply(
+    flight: MsfsFlightDebrief,
+    mission_eval: MissionEvaluation | None = None,
+) -> str:
     """Build a realistic e-ink coach debrief grounded in synced MSFS telemetry."""
     env = flight.envelope
     loc = f"EHLE RWY {flight.ehle.inferred_rwy}" if flight.ehle.near_ehle else (flight.airport_icao or "Sim")
+    if mission_eval is not None:
+        header = f"## CFI Mission Debrief: {mission_eval.mission_title} ({mission_eval.verdict} {mission_eval.score}/100)"
+        cfi_bullets = [
+            f"- RWY {mission_eval.rwy} {mission_eval.circuit_dir} | Gates: {', '.join(mission_eval.gates_hit) or 'none'} | Laps: {mission_eval.completed_laps}.",
+        ]
+        issues = [c for c in mission_eval.checks if c.status in ("fail", "warn")]
+        if issues:
+            for chk in issues[:3]:
+                cfi_bullets.append(f"- [{chk.status.upper()}] {chk.label}: {chk.measured} (target {chk.target}).")
+        else:
+            passed = [c for c in mission_eval.checks if c.status == "pass"]
+            highlights = "; ".join(f"{c.label} ({c.measured})" for c in passed[:2])
+            cfi_bullets.append(
+                f"- Strengths: all {len(mission_eval.checks)} checks passed"
+                + (f" — {highlights}." if highlights else ".")
+            )
+        cfi_bullets.append(
+            f"- Telemetry ({flight.session_id} @ {loc}): score {flight.overall_score}/100, "
+            f"NR {env.nr_min_rpm:.0f}-{env.nr_max_rpm:.0f} RPM ({env.nr_in_green_pct:.0f}% green), "
+            f"peak MAP {env.max_map_inhg:.1f} inHg, VRS {env.vrs_risk_events}, bounces {env.skid_bounce_count}."
+        )
+        return f"{header}\n" + "\n".join(cfi_bullets)
     bullets = [
         f"- Flight {flight.session_id} ({flight.aircraft_title} @ {loc}) scored {flight.overall_score}/100 over {flight.airborne_s:.0f}s airborne.",
         f"- NR {env.nr_min_rpm:.0f}-{env.nr_max_rpm:.0f} RPM ({env.nr_in_green_pct:.0f}% green), peak MAP {env.max_map_inhg:.1f} inHg, bounces {env.skid_bounce_count}, VRS events {env.vrs_risk_events}.",
@@ -176,6 +216,7 @@ class GeminiCoachService:
         instructions: str,
         progress: ProgressLog,
         latest_flight: MsfsFlightDebrief | None = None,
+        mission_eval: MissionEvaluation | None = None,
     ) -> str:
         prompt = (
             f"{instructions}\n\n"
@@ -184,6 +225,8 @@ class GeminiCoachService:
         )
         if latest_flight is not None:
             prompt += f"\n\n## Latest MSFS 2024 Flight Telemetry\n{_format_flight_telemetry(latest_flight)}"
+        if mission_eval is not None:
+            prompt += f"\n\n## Instructor Mission Grade\n{_format_mission_evaluation(mission_eval)}"
         return prompt
 
     async def _call_gemini(
@@ -228,6 +271,7 @@ class GeminiCoachService:
         progress: ProgressLog,
         instructions: str,
         latest_flight: MsfsFlightDebrief | None = None,
+        mission_eval: MissionEvaluation | None = None,
     ) -> LessonData:
         if not self.api_key and self.allow_mock:
             md = (
@@ -248,7 +292,7 @@ class GeminiCoachService:
 
         data = await self._call_gemini(
             [{"text": "new day"}],
-            self._build_system_prompt(instructions, progress, latest_flight=latest_flight),
+            self._build_system_prompt(instructions, progress, latest_flight=latest_flight, mission_eval=mission_eval),
         )
         md = self._extract_text(data)
         first_line = md.splitlines()[0].lstrip("# ").strip() if md else f"Day {progress.next_day}"
@@ -260,11 +304,12 @@ class GeminiCoachService:
         instructions: str,
         count: int = 10,
         latest_flight: MsfsFlightDebrief | None = None,
+        mission_eval: MissionEvaluation | None = None,
     ) -> QuizData:
         if not self.api_key and self.allow_mock:
             return _mock_quiz(progress.next_day, count)
 
-        sys_prompt = self._build_system_prompt(instructions, progress, latest_flight=latest_flight)
+        sys_prompt = self._build_system_prompt(instructions, progress, latest_flight=latest_flight, mission_eval=mission_eval)
         prompt = f"quiz me: {count} questions"
         last_err: Exception | None = None
         for attempt in range(2):
@@ -287,6 +332,7 @@ class GeminiCoachService:
         progress: ProgressLog,
         instructions: str,
         latest_flight: MsfsFlightDebrief | None = None,
+        mission_eval: MissionEvaluation | None = None,
     ) -> tuple[str, list[str]]:
         if not self.api_key and self.allow_mock:
             if mode == "rt_drill":
@@ -304,7 +350,7 @@ class GeminiCoachService:
                 )
             elif mode == "debrief":
                 if latest_flight is not None:
-                    reply = _mock_flight_coach_reply(latest_flight)
+                    reply = _mock_flight_coach_reply(latest_flight, mission_eval=mission_eval)
                 else:
                     reply = (
                         "## MSFS Coach Debrief\n"
@@ -312,7 +358,7 @@ class GeminiCoachService:
                         "- Next drill: hold a 3 ft hover box <=1.5 m drift and vertical zero-drift set-down."
                     )
             elif latest_flight is not None:
-                reply = _mock_flight_coach_reply(latest_flight)
+                reply = _mock_flight_coach_reply(latest_flight, mission_eval=mission_eval)
             else:
                 reply = (
                     "## Coach Debrief\n"
@@ -322,15 +368,23 @@ class GeminiCoachService:
             return reply, paginate_markdown(reply)
 
         if mode == "debrief":
-            debrief_prompt = (
-                "Give a concise, encouraging post-flight debrief of the student's synced MSFS 2024 Cabri G2 "
-                "telemetry above: 1 clear strength, 1-2 specific metric callouts (NR, MAP, VRS, hover drift, "
-                "or touchdown), and 1 actionable drill for the next EHLE sortie. Format as short bullets for "
-                "an 800x480 e-ink screen."
-                if latest_flight is not None
-                else "No MSFS 2024 flight telemetry is synced yet. Give 3 concise bullet tips for a Cabri G2 "
-                "hover and south-side circuit sortie at EHLE."
-            )
+            if mission_eval is not None:
+                debrief_prompt = (
+                    "Deliver a concise CFI post-flight mission debrief referencing the exact passed, warn, and failed "
+                    "checks in the Instructor Mission Grade and the MSFS 2024 telemetry above (NR, MAP, VRS, hover "
+                    "drift, or touchdown), plus 1 actionable drill for the next EHLE sortie. Format as short bullets "
+                    "for an 800x480 e-ink screen."
+                )
+            else:
+                debrief_prompt = (
+                    "Give a concise, encouraging post-flight debrief of the student's synced MSFS 2024 Cabri G2 "
+                    "telemetry above: 1 clear strength, 1-2 specific metric callouts (NR, MAP, VRS, hover drift, "
+                    "or touchdown), and 1 actionable drill for the next EHLE sortie. Format as short bullets for "
+                    "an 800x480 e-ink screen."
+                    if latest_flight is not None
+                    else "No MSFS 2024 flight telemetry is synced yet. Give 3 concise bullet tips for a Cabri G2 "
+                    "hover and south-side circuit sortie at EHLE."
+                )
             parts: list[dict] = [{"text": debrief_prompt}]
         else:
             mode_hint = (
@@ -345,7 +399,7 @@ class GeminiCoachService:
             ]
         data = await self._call_gemini(
             parts,
-            self._build_system_prompt(instructions, progress, latest_flight=latest_flight),
+            self._build_system_prompt(instructions, progress, latest_flight=latest_flight, mission_eval=mission_eval),
         )
         text = self._extract_text(data)
         return text, paginate_markdown(text)

@@ -769,3 +769,238 @@ def test_grader_edge_cases_unsorted_track_gradual_takeoff_single_wp_and_errors()
     assert south_chk.status == "fail"
     assert south_chk.critical is True
     assert south_chk.measured == "No south-side data"
+
+
+def test_mission_store_atomic_persistence_isolation_pruning_and_corrupt_recovery(tmp_path) -> None:
+    from app.mission_grader import evaluate_mission
+    from app.mission_store import MissionStore
+    from app.models import MsfsHoverSegment
+
+    alice_dir = tmp_path / "profiles" / "alice"
+    sandbox_dir = tmp_path / "profiles" / "sandbox"
+    alice_store = MissionStore(alice_dir)
+    sandbox_store = MissionStore(sandbox_dir)
+
+    # Missing file returns clean empty MissionState
+    initial = alice_store.load()
+    assert initial == MissionState()
+    assert initial.armed_mission_id is None
+    assert initial.rwy_override == "auto"
+    assert initial.evaluations == {}
+    assert alice_store.get_evaluation("missing") is None
+    assert alice_store.latest_for_mission("hover_box") == (None, 0)
+
+    # Arm mission + rwy_override, then update armed mission keeping rwy_override when None
+    armed = alice_store.set_armed("hover_box", rwy_override="05")
+    assert armed.armed_mission_id == "hover_box"
+    assert armed.rwy_override == "05"
+    reloaded = alice_store.load()
+    assert reloaded.armed_mission_id == "hover_box"
+    assert reloaded.rwy_override == "05"
+    assert list(alice_dir.glob("*.tmp")) == []
+
+    rearmed = alice_store.set_armed("ehle_circuit_3tng")
+    assert rearmed.armed_mission_id == "ehle_circuit_3tng"
+    assert rearmed.rwy_override == "05"
+
+    # Per-profile isolation
+    assert sandbox_store.load().armed_mission_id is None
+    sandbox_store.set_armed("steep_approach", rwy_override="23")
+    assert alice_store.load().armed_mission_id == "ehle_circuit_3tng"
+    assert sandbox_store.load().armed_mission_id == "steep_approach"
+
+    # Save multiple evaluations and check latest_for_mission + valid_session_ids pruning
+    hover_mission = build_mission_brief("hover_box", rwy="23")
+    ckt_mission = build_mission_brief("ehle_circuit_3tng", rwy="23")
+
+    ev_h1 = evaluate_mission(
+        _make_debrief(
+            session_id="20261130-090000-h1",
+            hover_segments=[MsfsHoverSegment(duration_s=50.0, mean_skid_agl_ft=3.0, mean_drift_radius_m=1.2, heading_span_deg=10.0)],
+        ),
+        hover_mission,
+    ).model_copy(update={"evaluated_at_utc": "2026-11-30T09:05:00Z", "score": 82})
+
+    ev_h2 = evaluate_mission(
+        _make_debrief(
+            session_id="20261130-110000-h2",
+            hover_segments=[MsfsHoverSegment(duration_s=60.0, mean_skid_agl_ft=3.2, mean_drift_radius_m=1.0, heading_span_deg=8.0)],
+        ),
+        hover_mission,
+    ).model_copy(update={"evaluated_at_utc": "2026-11-30T11:05:00+00:00", "score": 97})
+
+    ev_ckt = evaluate_mission(_make_debrief(session_id="20261130-100000-c1"), ckt_mission).model_copy(
+        update={"evaluated_at_utc": "2026-11-30T10:05:00+00:00"}
+    )
+
+    alice_store.save_evaluation(ev_h1.session_id, ev_h1)
+    alice_store.save_evaluation(ev_ckt.session_id, ev_ckt)
+    alice_store.save_evaluation(ev_h2.session_id, ev_h2)
+
+    assert alice_store.get_evaluation(ev_h1.session_id) == ev_h1
+    newest, count = alice_store.latest_for_mission("hover_box")
+    assert count == 2
+    assert newest is not None and newest.session_id == "20261130-110000-h2"
+    assert newest.score == 97
+    assert sandbox_store.latest_for_mission("hover_box") == (None, 0)
+
+    # Pruning removes stale keys not in valid_session_ids | {session_id}
+    ev_h3 = ev_h2.model_copy(update={"session_id": "20261130-120000-h3", "evaluated_at_utc": "2026-11-30T12:05:00+00:00"})
+    pruned_state = alice_store.save_evaluation(
+        ev_h3.session_id,
+        ev_h3,
+        valid_session_ids={"20261130-110000-h2"},
+    )
+    assert set(pruned_state.evaluations.keys()) == {"20261130-110000-h2", "20261130-120000-h3"}
+    assert alice_store.get_evaluation(ev_h1.session_id) is None
+    assert alice_store.get_evaluation(ev_ckt.session_id) is None
+    assert list(alice_dir.glob("*.tmp")) == []
+
+    # Disarm preserves evaluations
+    disarmed = alice_store.set_armed(None)
+    assert disarmed.armed_mission_id is None
+    assert len(disarmed.evaluations) == 2
+
+    # Corrupt JSON & schema recovery
+    state_file = alice_dir / "mission_state.json"
+    state_file.write_text("{corrupt json", encoding="utf-8")
+    assert alice_store.load() == MissionState()
+    state_file.write_text('{"evaluations": {"bad": {"score": "not-an-int"}}}', encoding="utf-8")
+    assert alice_store.load() == MissionState()
+
+
+async def test_gemini_cfi_debrief_injects_mission_evaluation_mock_and_http() -> None:
+    import json
+    from app.gemini_service import (
+        GeminiCoachService,
+        _format_mission_evaluation,
+        _mock_flight_coach_reply,
+    )
+    from app.mission_grader import evaluate_mission
+
+    mission = build_mission_brief("ehle_circuit_3tng", rwy="23")
+    track, tds = _build_circuit_track(mission, laps=3)
+    pass_flight = _make_debrief(track_enu_m=track, touchdowns=tds)
+    pass_eval = evaluate_mission(pass_flight, mission)
+
+    fail_flight = _make_debrief(
+        ehle={"near_ehle": True, "inferred_rwy": "23", "south_side_pct": 55.0, "max_agl_ft": 520.0},
+        track_enu_m=track,
+        touchdowns=tds,
+    )
+    fail_eval = evaluate_mission(fail_flight, mission)
+    warn_check = MissionCheckResult(
+        id="td_smooth",
+        category="touchdown",
+        label="Touchdown smoothness",
+        status="warn",
+        measured="2.3 kt lat",
+        target="<= 2.0 kt",
+    )
+    fail_eval_with_warn = fail_eval.model_copy(update={"checks": [*fail_eval.checks, warn_check]})
+
+    formatted = _format_mission_evaluation(fail_eval_with_warn)
+    assert mission.title in formatted
+    assert "RWY 23 RH" in formatted
+    assert "NEEDS WORK" in formatted
+    assert f"{fail_eval_with_warn.score}/100" in formatted
+    assert "[PASS]" in formatted
+    assert "[WARN] Touchdown smoothness: 2.3 kt lat (target <= 2.0 kt)" in formatted
+    assert "[FAIL]" in formatted
+
+    # Mock reply without mission_eval remains unchanged
+    plain_reply = _mock_flight_coach_reply(fail_flight)
+    assert plain_reply.startswith("## MSFS Coach Debrief\n")
+
+    # Mock reply with failing mission_eval
+    cfi_fail = _mock_flight_coach_reply(fail_flight, mission_eval=fail_eval_with_warn)
+    assert cfi_fail.startswith(f"## CFI Mission Debrief: {mission.title} (NEEDS WORK {fail_eval_with_warn.score}/100)")
+    assert "South" in cfi_fail or "Touchdown" in cfi_fail
+    assert fail_flight.session_id in cfi_fail
+
+    # Mock reply with passing mission_eval mentions strengths
+    cfi_pass = _mock_flight_coach_reply(pass_flight, mission_eval=pass_eval)
+    assert cfi_pass.startswith(f"## CFI Mission Debrief: {mission.title} (PASS {pass_eval.score}/100)")
+    assert pass_flight.session_id in cfi_pass
+
+    # Mock mode GeminiCoachService
+    mock_svc = GeminiCoachService(api_key="", model="gemini-test", tts_model="tts-test", allow_mock=True)
+    mock_reply, mock_pages = await mock_svc.answer_voice_ptt(
+        b"",
+        "debrief",
+        ProgressLog(next_day=16),
+        "CFI instructions",
+        latest_flight=fail_flight,
+        mission_eval=fail_eval_with_warn,
+    )
+    assert mock_reply.startswith(f"## CFI Mission Debrief: {mission.title}")
+    assert len(mock_pages) >= 1
+
+    # Live HTTP mode with MockTransport
+    captured_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured_bodies.append(body)
+        if "quiz me" in body["contents"][0]["parts"][0]["text"]:
+            payload = {
+                "topic": "EHLE Circuit",
+                "questions": [
+                    {
+                        "id": 1,
+                        "stem": "Circuit direction for RWY 23?",
+                        "options": {"A": "LH", "B": "RH", "C": "Both", "D": "None"},
+                        "correct": "B",
+                        "explanation": "RWY 23 uses a south-side right-hand circuit.",
+                        "concept": "EHLE RWY 23 RH",
+                    }
+                ],
+            }
+            text = f"<quiz_json>{json.dumps(payload)}</quiz_json>"
+        else:
+            text = "## CFI Debrief\n- Good NR control.\n- Keep south of RWY 23."
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": text}]}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        svc = GeminiCoachService(
+            api_key="test-key",
+            model="gemini-test",
+            tts_model="tts-test",
+            allow_mock=False,
+            client=client,
+        )
+        await svc.generate_lesson(
+            ProgressLog(next_day=16),
+            "CFI instructions",
+            latest_flight=fail_flight,
+            mission_eval=fail_eval_with_warn,
+        )
+        await svc.generate_quiz(
+            ProgressLog(next_day=16),
+            "CFI instructions",
+            count=1,
+            latest_flight=fail_flight,
+            mission_eval=fail_eval_with_warn,
+        )
+        reply, pages = await svc.answer_voice_ptt(
+            b"RIFF\x00\x00\x00\x00WAVE",
+            "debrief",
+            ProgressLog(next_day=16),
+            "CFI instructions",
+            latest_flight=fail_flight,
+            mission_eval=fail_eval_with_warn,
+        )
+
+    assert "CFI Debrief" in reply and len(pages) == 1
+    assert len(captured_bodies) == 3
+    for body in captured_bodies:
+        sys_text = body["systemInstruction"]["parts"][0]["text"]
+        assert "## Instructor Mission Grade" in sys_text
+        assert mission.title in sys_text
+        assert "[FAIL]" in sys_text
+
+    debrief_parts = captured_bodies[2]["contents"][0]["parts"]
+    assert all("inlineData" not in part for part in debrief_parts)
+    assert len(debrief_parts) == 1
+    assert "mission" in debrief_parts[0]["text"].lower()
+
