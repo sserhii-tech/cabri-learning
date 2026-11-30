@@ -747,18 +747,61 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return renderer.render_cabri_flows(orientation, cursor=cursor), orientation, "1bit", 1, ""
         if screen_id == "weak_spots":
             return renderer.render_weak_spots(progress, orientation, cursor=cursor), orientation, "1bit", 1, ""
+        if screen_id == "mission":
+            mstore = _missions_for(prof)
+            mstate = mstore.load()
+            rec_id = recommend_mission_id(progress)
+            rwy = _resolve_mission_rwy(wx, mstate.rwy_override)
+            briefs = list_mission_briefs(rwy)
+            total_missions = len(briefs)
+            idx = max(0, min(page, total_missions - 1))
+            brief = briefs[idx]
+            last_eval, _ = mstore.latest_for_mission(brief.id)
+            return (
+                renderer.render_mission_brief(
+                    brief,
+                    index=idx,
+                    total=total_missions,
+                    wx=wx,
+                    is_armed=(mstate.armed_mission_id == brief.id),
+                    is_recommended=(rec_id == brief.id),
+                    last_eval=last_eval,
+                    orientation=orientation,
+                    cursor=cursor,
+                ),
+                orientation,
+                "4gray",
+                total_missions,
+                "",
+            )
         if screen_id == "msfs_debrief":
             flights = _msfs_for(prof).list_debriefs(limit=50)
             total_flights = len(flights)
             if total_flights == 0:
                 debrief = None
                 idx = 0
+                ev = None
+                waypoints = None
             else:
                 idx = max(0, min(page, total_flights - 1))
                 debrief = flights[idx]
+                ev = _missions_for(prof).get_evaluation(debrief.session_id)
+                if ev is not None:
+                    try:
+                        waypoints = build_mission_brief(ev.mission_id, ev.rwy).waypoints
+                    except KeyError:
+                        waypoints = None
+                else:
+                    waypoints = None
             return (
                 renderer.render_msfs_debrief(
-                    debrief, index=idx, total=total_flights, orientation=orientation, cursor=cursor
+                    debrief,
+                    index=idx,
+                    total=total_flights,
+                    orientation=orientation,
+                    cursor=cursor,
+                    evaluation=ev,
+                    mission_waypoints=waypoints,
                 ),
                 orientation,
                 "4gray",

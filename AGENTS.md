@@ -97,4 +97,13 @@ This repository is the server/e-ink side of the Phase 2 integration (`v1.0` cont
 - **`GET /api/v1/health`** -> includes additive backwards-compatible fields `msfs_flight_count: int` and `latest_msfs_score: int | None`.
 - **`GET /api/v1/screen/msfs_debrief?orientation=landscape|portrait&page=0`** -> `4gray` (`96,000` bytes) scorecard with EHLE RWY 05/23 centerline (`49°` true around `(0, 0)` ENU) + `track_enu_m` ground/airborne plot, NR/MAP/VRS/Touchdown/Hover metrics, weak spots, softkeys `["Prev Flt", "Next Flt", "PTT Coach", "Home"]`, and `X-Total-Pages = max(1, total_flights)` (`page=0` = newest).
 - **`POST /api/v1/voice/ptt?mode=coach|rt_drill`** (plus lesson/quiz generation) -> injects the target profile's latest `MsfsFlightDebrief` into `GeminiCoachService` system prompt (and mock coach debrief replies) so PTT coaching uses real MSFS 2024 telemetry.
-- **Hardware Emulator (`/emulator`):** Includes `MSFS Debrief` toolbar button, `S1/S2` + `EC11` flight paging, and `S3` / knob-push telemetry-aware PTT coaching (`>=2.0s` WAV safeguard honored).
+- **Hardware Emulator (`/emulator`):** Includes `MSFS Debrief` and `Instructor Brief` toolbar buttons, `S1/S2` + `EC11` paging, `S3` / knob-push telemetry-aware PTT coaching (`>=2.0s` WAV safeguard honored) or mission arming.
+
+### Instructor Pilot & Mission Grading Mode
+- **Modules:** `missions.py` (EHLE RWY `05`/`23` runway-frame transforms, 7-mission catalog, weak-spot + syllabus-day recommender), `mission_grader.py` (deterministic check evaluation & `PASS` / `NEEDS WORK` verdict), and `mission_store.py` (per-profile `mission_state.json` persistence).
+- **Mission & Grading Endpoints:**
+  - `GET /api/v1/missions` -> catalog of 7 missions with `is_armed`, `is_recommended`, and latest evaluation summary for active/overridden EHLE runway.
+  - `GET /api/v1/missions/active` -> active mission (`manual` armed or `auto` recommended) plus `last_evaluation`.
+  - `POST /api/v1/missions/select` -> arms `mission_id` (or `"auto"`) and optional `rwy_override` (`"auto" | "05" | "23"`).
+  - `POST /api/v1/flights/{session_id}/evaluate?mission_id=...` and `GET /api/v1/flights/{session_id}/evaluation` -> grades or retrieves a stored `MissionEvaluation` for a flight.
+  - `GET /api/v1/screen/mission?orientation=landscape|portrait&page=0` -> `4gray` (`96,000` bytes) Instructor Mission Briefing screen with EHLE waypoint map, pass criteria, softkeys `["Prev Msn", "Next Msn", "Arm Msn", "Debrief"]`, and `X-Total-Pages = 7`; graded flights also overlay waypoint hit/miss rings and mission checks onto `GET /api/v1/screen/msfs_debrief`.

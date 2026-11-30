@@ -1224,3 +1224,127 @@ def test_api_missions_endpoints_auth_isolation_and_armed_auto_grading(tmp_path) 
         "synced_github",
         "total_flights",
     }
+
+
+def test_mission_brief_and_graded_msfs_debrief_4gray_screens_and_emulator(tmp_path) -> None:
+    from fastapi.testclient import TestClient
+    from app.config import Settings
+    from app.ehle_weather import parse_ehle_metar
+    from app.epd_pack import FRAME_BYTES_4GRAY, unpack_4gray
+    from app.main import create_app
+    from app.mission_grader import evaluate_mission
+    from app.renderer import EinkRenderer
+
+    renderer = EinkRenderer()
+    wx = parse_ehle_metar("EHLE 301225Z 24012KT 9999 FEW025 14/07 Q1018")
+
+    # 1. render_mission_brief in landscape & portrait (armed+eval and un-armed+no-eval)
+    ckt_mission = build_mission_brief("ehle_circuit_3tng", rwy="23")
+    hover_mission = build_mission_brief("hover_box", rwy="23")
+    track, tds = _build_circuit_track(ckt_mission, laps=2)
+    debrief = _make_debrief(
+        session_id="20261130-160000-vis01",
+        ehle={"near_ehle": True, "min_distance_nm": 0.1, "inferred_rwy": "23", "south_side_pct": 62.0, "max_agl_ft": 510.0},
+        track_enu_m=track,
+        touchdowns=tds,
+    )
+    ev = evaluate_mission(debrief, ckt_mission)
+
+    for mission, idx, armed, rec, last_ev in [
+        (ckt_mission, 3, True, False, ev),
+        (hover_mission, 0, False, True, None),
+    ]:
+        for orient in ("landscape", "portrait"):
+            img = renderer.render_mission_brief(
+                mission,
+                index=idx,
+                total=7,
+                wx=wx,
+                is_armed=armed,
+                is_recommended=rec,
+                last_eval=last_ev,
+                orientation=orient,
+                cursor=2 if armed else None,
+            )
+            packed = renderer.encode(img, orient, "4gray")
+            assert len(packed) == FRAME_BYTES_4GRAY == 96000
+            unpacked = unpack_4gray(packed)
+            assert unpacked.size == (800, 480)
+            assert set(unpacked.tobytes()) == {0, 85, 170, 255}
+
+    # 2. render_msfs_debrief with evaluation + mission_waypoints vs without
+    for orient in ("landscape", "portrait"):
+        plain_img = renderer.render_msfs_debrief(debrief, index=0, total=1, orientation=orient)
+        graded_img = renderer.render_msfs_debrief(
+            debrief,
+            index=0,
+            total=1,
+            orientation=orient,
+            evaluation=ev,
+            mission_waypoints=ckt_mission.waypoints,
+        )
+        plain_packed = renderer.encode(plain_img, orient, "4gray")
+        graded_packed = renderer.encode(graded_img, orient, "4gray")
+        assert len(plain_packed) == FRAME_BYTES_4GRAY == 96000
+        assert len(graded_packed) == FRAME_BYTES_4GRAY == 96000
+        assert set(unpack_4gray(plain_packed).tobytes()) == {0, 85, 170, 255}
+        assert set(unpack_4gray(graded_packed).tobytes()) == {0, 85, 170, 255}
+        assert plain_packed != graded_packed
+
+    # 3. HTTP endpoints & emulator HTML
+    settings = Settings(
+        _env_file=None,
+        device_token="secret-tok",
+        gemini_api_key="",
+        github_token="",
+        data_dir=tmp_path,
+        allow_mock_ai=True,
+    )
+    client = TestClient(create_app(settings))
+    headers = {"Authorization": "Bearer secret-tok"}
+
+    r_land = client.get("/api/v1/screen/mission?orientation=landscape&page=3", headers=headers)
+    assert r_land.status_code == 200
+    assert r_land.headers["X-Pixel-Format"] == "4gray"
+    assert r_land.headers["X-Orientation"] == "landscape"
+    assert r_land.headers["X-Total-Pages"] == "7"
+    assert len(r_land.content) == 96000
+
+    r_port = client.get("/api/v1/screen/mission?orientation=portrait&page=0", headers=headers)
+    assert r_port.status_code == 200
+    assert r_port.headers["X-Pixel-Format"] == "4gray"
+    assert r_port.headers["X-Orientation"] == "portrait"
+    assert r_port.headers["X-Total-Pages"] == "7"
+    assert len(r_port.content) == 96000
+
+    r_png = client.get("/debug/preview/mission?orientation=landscape&page=3", headers=headers)
+    assert r_png.status_code == 200
+    assert r_png.content.startswith(b"\x89PNG")
+
+    # Ungraded vs graded msfs_debrief via HTTP
+    assert client.post("/api/v1/flights/debrief", json=debrief.model_dump(), headers=headers).status_code == 200
+    r_ungraded = client.get("/api/v1/screen/msfs_debrief?orientation=landscape&page=0", headers=headers)
+    assert r_ungraded.status_code == 200
+    assert r_ungraded.headers["X-Pixel-Format"] == "4gray"
+    assert len(r_ungraded.content) == 96000
+
+    assert (
+        client.post(
+            "/api/v1/missions/select",
+            json={"mission_id": "ehle_circuit_3tng", "rwy_override": "23"},
+            headers=headers,
+        ).status_code
+        == 200
+    )
+    assert client.post(f"/api/v1/flights/{debrief.session_id}/evaluate", headers=headers).status_code == 200
+    r_graded = client.get("/api/v1/screen/msfs_debrief?orientation=landscape&page=0", headers=headers)
+    assert r_graded.status_code == 200
+    assert r_graded.headers["X-Pixel-Format"] == "4gray"
+    assert len(r_graded.content) == 96000
+    assert r_graded.content != r_ungraded.content
+
+    r_emu = client.get("/emulator")
+    assert r_emu.status_code == 200
+    assert 'id="missionBriefBtn"' in r_emu.text
+    assert "/api/v1/missions/select" in r_emu.text
+    assert '"mission"' in r_emu.text

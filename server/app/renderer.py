@@ -4,7 +4,19 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 from app.checklists import ChecklistDefinition
 from app.epd_pack import encode_frame
-from app.models import EhleWeather, LessonData, MsfsFlightDebrief, Orientation, PixelFormat, ProfileConfig, ProgressLog, QuizData
+from app.models import (
+    EhleWeather,
+    LessonData,
+    MissionBrief,
+    MissionEvaluation,
+    MissionWaypoint,
+    MsfsFlightDebrief,
+    Orientation,
+    PixelFormat,
+    ProfileConfig,
+    ProgressLog,
+    QuizData,
+)
 
 
 def _clip_segment(
@@ -718,11 +730,255 @@ class EinkRenderer:
         draw.rounded_rectangle([x0, y0, x1, y0 + header_h], radius=radius, fill=fill)
         draw.rectangle([x0, y0 + min(radius, header_h // 2), x1, y0 + header_h], fill=fill)
 
+    def _wrap_lines_to_width(
+        self,
+        draw: ImageDraw.ImageDraw,
+        text: str,
+        font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+        max_w: int,
+        max_lines: int,
+    ) -> list[str]:
+        words = text.split()
+        if not words or max_lines <= 0:
+            return []
+        lines: list[str] = []
+        cur = ""
+        for idx, word in enumerate(words):
+            cand = f"{cur} {word}".strip()
+            if draw.textbbox((0, 0), cand, font=font)[2] <= max_w:
+                cur = cand
+                continue
+            if cur:
+                lines.append(cur)
+                if len(lines) >= max_lines:
+                    lines[-1] = self._truncate_to_width(draw, f"{lines[-1]} {' '.join(words[idx:])}", font, max_w)
+                    return lines
+                cur = word
+            else:
+                lines.append(self._truncate_to_width(draw, word, font, max_w))
+                if len(lines) >= max_lines:
+                    return lines
+                cur = ""
+        if cur and len(lines) < max_lines:
+            lines.append(self._truncate_to_width(draw, cur, font, max_w))
+        return lines
+
+    def _draw_mission_map(
+        self,
+        draw: ImageDraw.ImageDraw,
+        box: tuple[int, int, int, int],
+        mission: MissionBrief,
+        wx: EhleWeather,
+    ) -> None:
+        x0, y0, x1, y1 = box
+        self._draw_card_header_bar(draw, box, 26, fill=170)
+        draw.line([x0, y0 + 26, x1, y0 + 26], fill=0, width=2)
+
+        rwy_tag = f"RWY {mission.rwy} {mission.circuit_dir}"
+        tb = draw.textbbox((0, 0), rwy_tag, font=self.f_xs)
+        tag_w = (tb[2] - tb[0]) + 14
+        draw.text((x1 - (tb[2] - tb[0]) - 10, y0 + 7), rwy_tag, fill=0, font=self.f_xs)
+        raw_title = "EHLE 05/23 BRIEF" if (x1 - x0) < 360 else "EHLE RWY 05/23 BRIEF"
+        map_title = self._truncate_to_width(draw, raw_title, self.f_b_sm, (x1 - x0) - 20 - tag_w)
+        draw.text((x0 + 10, y0 + 6), map_title, fill=0, font=self.f_b_sm)
+
+        px0, py0, px1, py1 = x0 + 8, y0 + 32, x1 - 8, y1 - 26
+        rad = math.radians(49.0)
+        re, rn = math.sin(rad), math.cos(rad)
+        xs = [0.0, -950.0 * re, 950.0 * re]
+        ys = [0.0, -950.0 * rn, 950.0 * rn]
+        for wp in mission.waypoints:
+            pad_m = wp.radius_m * 0.6
+            xs.extend([wp.east_m - pad_m, wp.east_m + pad_m])
+            ys.extend([wp.north_m - pad_m, wp.north_m + pad_m])
+
+        min_e, max_e = min(xs), max(xs)
+        min_n, max_n = min(ys), max(ys)
+        span_e = max(200.0, max_e - min_e) * 1.25
+        span_n = max(200.0, max_n - min_n) * 1.25
+        mid_e = (min_e + max_e) * 0.5
+        mid_n = (min_n + max_n) * 0.5
+        vw = max(40, px1 - px0)
+        vh = max(40, py1 - py0)
+        m_per_px = max(span_e / vw, span_n / vh)
+        cx_px = (px0 + px1) * 0.5
+        cy_px = (py0 + py1) * 0.5
+
+        def to_px(e_m: float, n_m: float) -> tuple[float, float]:
+            return cx_px + (e_m - mid_e) / m_per_px, cy_px - (n_m - mid_n) / m_per_px
+
+        # EHLE RWY 05/23 (049 deg true)
+        r0 = to_px(-950.0 * re, -950.0 * rn)
+        r1 = to_px(950.0 * re, 950.0 * rn)
+        clipped = _clip_segment(r0[0], r0[1], r1[0], r1[1], px0 + 4, py0 + 4, px1 - 4, py1 - 4)
+        if clipped:
+            c0, c1 = clipped
+            draw.line([c0, c1], fill=85, width=9)
+            draw.line([c0, c1], fill=255, width=2)
+            lx0 = max(px0 + 4, min(px1 - 28, c0[0] + 6))
+            ly0 = max(py0 + 2, min(py1 - 20, c0[1] - 22))
+            lx1 = max(px0 + 4, min(px1 - 28, c1[0] - 24))
+            ly1 = max(py0 + 2, min(py1 - 20, c1[1] + 6))
+            for lx, ly, tag in ((lx0, ly0, "05"), (lx1, ly1, "23")):
+                tb2 = draw.textbbox((0, 0), tag, font=self.f_xs)
+                tw, th = tb2[2] - tb2[0], tb2[3] - tb2[1]
+                draw.rectangle([lx - 2, ly, lx + tw + 3, ly + th + 4], fill=255)
+                draw.text((lx, ly), tag, fill=0, font=self.f_xs)
+
+        # North indicator
+        nx, ny = px0 + 12, py0 + 6
+        draw.text((nx - 4, ny), "N", fill=85, font=self.f_xs)
+        draw.line([(nx, ny + 15), (nx, ny + 32)], fill=85, width=2)
+        draw.polygon([(nx, ny + 13), (nx - 4, ny + 20), (nx + 4, ny + 20)], fill=85)
+
+        # Sequence connectors between waypoints (and closing loop for circuits)
+        if len(mission.waypoints) >= 2:
+            pairs = list(zip(mission.waypoints, mission.waypoints[1:]))
+            if len(mission.waypoints) >= 3:
+                pairs.append((mission.waypoints[-1], mission.waypoints[0]))
+            for wa, wb in pairs:
+                ax, ay = to_px(wa.east_m, wa.north_m)
+                bx, by = to_px(wb.east_m, wb.north_m)
+                seg = _clip_segment(ax, ay, bx, by, px0 + 2, py0 + 2, px1 - 2, py1 - 2)
+                if seg:
+                    draw.line([seg[0], seg[1]], fill=85, width=2)
+
+        # Waypoint rings, numbered markers, and code pills
+        seq_num = 0
+        for wp in mission.waypoints:
+            wx_px, wy_px = to_px(wp.east_m, wp.north_m)
+            ix, iy = int(round(wx_px)), int(round(wy_px))
+            r_px = max(10, min(28, int(round(wp.radius_m / m_per_px))))
+            if px0 <= ix <= px1 and py0 <= iy <= py1:
+                draw.ellipse([ix - r_px, iy - r_px, ix + r_px, iy + r_px], outline=85, width=2)
+                mr = 9
+                draw.ellipse([ix - mr, iy - mr, ix + mr, iy + mr], fill=0, outline=255, width=1)
+                if wp.code == "PAD":
+                    marker_txt = "H"
+                else:
+                    seq_num += 1
+                    marker_txt = str(seq_num)
+                mb = draw.textbbox((0, 0), marker_txt, font=self.f_xs)
+                mw, mh = mb[2] - mb[0], mb[3] - mb[1]
+                draw.text((ix - mw // 2 - mb[0], iy - mh // 2 - mb[1]), marker_txt, fill=255, font=self.f_xs)
+
+                cb = draw.textbbox((0, 0), wp.code, font=self.f_xs)
+                cw_tag, ch_tag = cb[2] - cb[0], cb[3] - cb[1]
+                tx = max(px0 + 2, min(px1 - cw_tag - 6, ix + mr + 4))
+                ty = max(py0 + 2, min(py1 - ch_tag - 6, iy - ch_tag // 2 - 2))
+                draw.rectangle([tx - 2, ty, tx + cw_tag + 3, ty + ch_tag + 4], fill=255)
+                draw.text((tx, ty), wp.code, fill=0, font=self.f_xs)
+
+        # Bottom scale bar + wind summary
+        draw.line([x0, y1 - 24, x1, y1 - 24], fill=170, width=1)
+        meters, bar_px = _pick_scale_bar_m(m_per_px)
+        bx0, by = x0 + 10, y1 - 9
+        draw.line([(bx0, by - 4), (bx0, by), (bx0 + bar_px, by), (bx0 + bar_px, by - 4)], fill=0, width=2)
+        draw.text((bx0 + bar_px + 5, y1 - 20), f"{meters}m", fill=0, font=self.f_xs)
+        wnd_txt = f"WND {_format_wind_dir(wx.wind_dir_deg)}/{wx.wind_speed_kt}kt"
+        wb2 = draw.textbbox((0, 0), wnd_txt, font=self.f_xs)
+        draw.text((x1 - (wb2[2] - wb2[0]) - 8, y1 - 20), wnd_txt, fill=85, font=self.f_xs)
+
+        draw.rounded_rectangle([x0, y0, x1, y1], radius=8, outline=0, width=2)
+
+    def render_mission_brief(
+        self,
+        mission: MissionBrief,
+        index: int,
+        total: int,
+        wx: EhleWeather,
+        is_armed: bool = False,
+        is_recommended: bool = False,
+        last_eval: MissionEvaluation | None = None,
+        orientation: Orientation = "landscape",
+        cursor: int | None = None,
+    ) -> Image.Image:
+        """Render the 4-gray Instructor Pilot Mission Briefing & Waypoint Map screen."""
+        img, draw, w, h = self._canvas(orientation)
+        clamped_total = max(1, total)
+        clamped_idx = max(0, min(index, clamped_total - 1))
+        sk_active = cursor if cursor in (0, 1, 2, 3) else None
+
+        hdr_title = f"INSTRUCTOR • RWY {mission.rwy} {mission.circuit_dir}"
+        y = self._draw_header(draw, w, hdr_title, f"M {clamped_idx + 1}/{clamped_total}")
+        cw, cy_max = self._draw_softkeys(
+            draw, w, h, orientation, ["Prev Msn", "Next Msn", "Arm Msn", "Debrief"], active_idx=sk_active
+        )
+
+        state_lbl = "ARMED" if is_armed else ("RECOMMENDED" if is_recommended else "AVAILABLE")
+        meta_txt = f"Days {mission.syllabus_days} | {state_lbl} | Wind {_format_wind_dir(wx.wind_dir_deg)}/{wx.wind_speed_kt}kt"
+        draw.text((14, y + 2), self._truncate_to_width(draw, meta_txt, self.f_xs, cw - 28), fill=0, font=self.f_xs)
+
+        if orientation == "landscape":
+            map_box = (12, y + 24, 336, cy_max - 10)
+            card_box = (346, y + 24, cw - 10, cy_max - 10)
+        else:
+            map_box = (14, y + 24, cw - 14, y + 276)
+            card_box = (14, y + 286, cw - 14, cy_max - 8)
+
+        self._draw_mission_map(draw, map_box, mission, wx)
+
+        cx0, cy0, cx1, cy1 = card_box
+        self._draw_card_header_bar(draw, card_box, 34, fill=0)
+        badge = "[ARMED]" if is_armed else ("[AUTO]" if is_recommended else "")
+        badge_w = 0
+        if badge:
+            bb = draw.textbbox((0, 0), badge, font=self.f_xs)
+            badge_w = (bb[2] - bb[0]) + 10
+            draw.text((cx1 - (bb[2] - bb[0]) - 10, cy0 + 9), badge, fill=255, font=self.f_xs)
+        title_fit = self._truncate_to_width(draw, mission.title.upper(), self.f_b_sm, (cx1 - cx0) - 20 - badge_w)
+        draw.text((cx0 + 10, cy0 + 8), title_fit, fill=255, font=self.f_b_sm)
+
+        inner_w = (cx1 - cx0) - 20
+        ty = cy0 + 40
+        for line in self._wrap_lines_to_width(draw, mission.summary, self.f_xs, inner_w, max_lines=2):
+            draw.text((cx0 + 10, ty), line, fill=0, font=self.f_xs)
+            ty += 17
+
+        ty += 4
+        draw.line([cx0 + 8, ty, cx1 - 8, ty], fill=170, width=1)
+        ty += 7
+
+        strip_h = 28
+        strip_y0 = cy1 - strip_h
+        if ty + 20 < strip_y0:
+            draw.text((cx0 + 10, ty), "PASS CRITERIA", fill=0, font=self.f_b_sm)
+            ty += 22
+            for idx_c, crit in enumerate(mission.criteria_lines[:4]):
+                if ty + 18 > strip_y0 - 4:
+                    break
+                c_fit = self._truncate_to_width(draw, crit, self.f_xs, inner_w)
+                draw.text((cx0 + 10, ty), c_fit, fill=0, font=self.f_xs)
+                ty += 19
+                if idx_c < 3 and ty + 16 <= strip_y0 - 4:
+                    draw.line([cx0 + 8, ty - 2, cx1 - 8, ty - 2], fill=170, width=1)
+                    ty += 3
+
+        draw.rounded_rectangle([cx0, strip_y0, cx1, cy1], radius=8, fill=170)
+        draw.rectangle([cx0, strip_y0, cx1, strip_y0 + 8], fill=170)
+        draw.line([cx0, strip_y0, cx1, strip_y0], fill=0, width=1)
+        if last_eval is not None:
+            passed_cnt = sum(1 for c in last_eval.checks if c.status == "pass")
+            status_txt = f"LAST: {last_eval.verdict} {last_eval.score}/100 ({passed_cnt}/{len(last_eval.checks)} OK)"
+        else:
+            status_txt = "NOT FLOWN YET — Press S3 / Knob to Arm"
+        draw.text(
+            (cx0 + 10, strip_y0 + 6),
+            self._truncate_to_width(draw, status_txt, self.f_xs, inner_w),
+            fill=0,
+            font=self.f_xs,
+        )
+
+        draw.rounded_rectangle([cx0, cy0, cx1, cy1], radius=8, outline=0, width=2)
+        return img
+
     def _draw_msfs_track_map(
         self,
         draw: ImageDraw.ImageDraw,
         box: tuple[int, int, int, int],
         debrief: MsfsFlightDebrief,
+        evaluation: MissionEvaluation | None = None,
+        mission_waypoints: list[MissionWaypoint] | None = None,
     ) -> None:
         x0, y0, x1, y1 = box
         self._draw_card_header_bar(draw, box, 26, fill=170)
@@ -758,6 +1014,12 @@ class EinkRenderer:
                 ys = [*ys, 0.0]
         elif not xs:
             xs, ys = [-200.0, 200.0], [-200.0, 200.0]
+
+        if mission_waypoints:
+            for wp in mission_waypoints:
+                if abs(wp.east_m) <= 3500.0 and abs(wp.north_m) <= 3500.0:
+                    xs.append(wp.east_m)
+                    ys.append(wp.north_m)
 
         min_e, max_e = min(xs), max(xs)
         min_n, max_n = min(ys), max(ys)
@@ -800,6 +1062,26 @@ class EinkRenderer:
         draw.line([(nx, ny + 15), (nx, ny + 32)], fill=85, width=2)
         draw.polygon([(nx, ny + 13), (nx - 4, ny + 20), (nx + 4, ny + 20)], fill=85)
 
+        # Target mission waypoint rings drawn behind the flight track
+        if mission_waypoints:
+            hit_set = set(evaluation.gates_hit) if evaluation is not None else set()
+            for wp in mission_waypoints:
+                wx_px, wy_px = to_px(wp.east_m, wp.north_m)
+                ix, iy = int(round(wx_px)), int(round(wy_px))
+                if not (px0 <= ix <= px1 and py0 <= iy <= py1):
+                    continue
+                r_px = max(8, min(26, int(round(wp.radius_m / m_per_px))))
+                is_hit = evaluation is not None and wp.code in hit_set
+                ring_c = 85 if is_hit else 170
+                tag_c = 0 if is_hit else 85
+                draw.ellipse([ix - r_px, iy - r_px, ix + r_px, iy + r_px], outline=ring_c, width=2)
+                cb = draw.textbbox((0, 0), wp.code, font=self.f_xs)
+                cw_tag, ch_tag = cb[2] - cb[0], cb[3] - cb[1]
+                tx = max(px0 + 2, min(px1 - cw_tag - 6, ix + 6))
+                ty = max(py0 + 2, min(py1 - ch_tag - 6, iy - ch_tag // 2 - 2))
+                draw.rectangle([tx - 2, ty, tx + cw_tag + 3, ty + ch_tag + 4], fill=255)
+                draw.text((tx, ty), wp.code, fill=tag_c, font=self.f_xs)
+
         if len(pts) >= 2:
             for i in range(len(pts) - 1):
                 a, b = pts[i], pts[i + 1]
@@ -839,12 +1121,22 @@ class EinkRenderer:
         draw: ImageDraw.ImageDraw,
         box: tuple[int, int, int, int],
         debrief: MsfsFlightDebrief,
+        evaluation: MissionEvaluation | None = None,
     ) -> None:
         x0, y0, x1, y1 = box
         self._draw_card_header_bar(draw, box, 34, fill=0)
         env = debrief.envelope
-        rwy_tag = f"RWY {debrief.ehle.inferred_rwy}" if debrief.ehle.near_ehle else (debrief.airport_icao or "SIM")
-        draw.text((x0 + 10, y0 + 7), f"SCORE {debrief.overall_score}/100  |  {rwy_tag}", fill=255, font=self.f_b_sm)
+        if evaluation is not None:
+            hdr_txt = f"SCORE {debrief.overall_score}/100  |  {evaluation.verdict}"
+        else:
+            rwy_tag = f"RWY {debrief.ehle.inferred_rwy}" if debrief.ehle.near_ehle else (debrief.airport_icao or "SIM")
+            hdr_txt = f"SCORE {debrief.overall_score}/100  |  {rwy_tag}"
+        draw.text(
+            (x0 + 10, y0 + 7),
+            self._truncate_to_width(draw, hdr_txt, self.f_b_sm, (x1 - x0) - 20),
+            fill=255,
+            font=self.f_b_sm,
+        )
 
         tds = debrief.touchdowns
         if tds:
@@ -884,17 +1176,40 @@ class EinkRenderer:
 
         wy = ry + 6
         if wy + 24 < y1 - 6:
-            draw.text((x0 + 10, wy), "WEAK SPOTS TO DRILL", fill=0, font=self.f_b_sm)
-            wy += 22
-            spots = debrief.detected_weak_spots[:4]
-            if not spots:
-                draw.text((x0 + 12, wy), "No weak spots — clean flight!", fill=85, font=self.f_sm)
-            else:
-                for spot in spots:
+            if evaluation is not None:
+                passed = sum(1 for c in evaluation.checks if c.status == "pass")
+                total_chk = len(evaluation.checks)
+                sec_hdr = self._truncate_to_width(
+                    draw,
+                    f"MISSION: {evaluation.mission_title} ({passed}/{total_chk})",
+                    self.f_b_sm,
+                    (x1 - x0) - 20,
+                )
+                draw.text((x0 + 10, wy), sec_hdr, fill=0, font=self.f_b_sm)
+                wy += 22
+                priority = {"fail": 0, "warn": 1, "pass": 2}
+                prefix_map = {"fail": "[X]", "warn": "[!]", "pass": "[OK]"}
+                ordered = sorted(evaluation.checks, key=lambda c: priority.get(c.status, 3))
+                max_line_w = (x1 - x0) - 20
+                for chk in ordered:
                     if wy + 16 > y1 - 6:
                         break
-                    wy = self._draw_wrapped(draw, f"- {spot}", x0 + 10, wy, (x1 - x0) - 20, y1 - 6, self.f_xs, 17)
-                    wy += 3
+                    tag = prefix_map.get(chk.status, "[OK]")
+                    line = self._truncate_to_width(draw, f"{tag} {chk.label}: {chk.measured}", self.f_xs, max_line_w)
+                    draw.text((x0 + 10, wy), line, fill=(0 if chk.status in ("fail", "warn") else 85), font=self.f_xs)
+                    wy += 17
+            else:
+                draw.text((x0 + 10, wy), "WEAK SPOTS TO DRILL", fill=0, font=self.f_b_sm)
+                wy += 22
+                spots = debrief.detected_weak_spots[:4]
+                if not spots:
+                    draw.text((x0 + 12, wy), "No weak spots — clean flight!", fill=85, font=self.f_sm)
+                else:
+                    for spot in spots:
+                        if wy + 16 > y1 - 6:
+                            break
+                        wy = self._draw_wrapped(draw, f"- {spot}", x0 + 10, wy, (x1 - x0) - 20, y1 - 6, self.f_xs, 17)
+                        wy += 3
 
         draw.rounded_rectangle([x0, y0, x1, y1], radius=8, outline=0, width=2)
 
@@ -905,6 +1220,8 @@ class EinkRenderer:
         total: int = 0,
         orientation: Orientation = "landscape",
         cursor: int | None = None,
+        evaluation: MissionEvaluation | None = None,
+        mission_waypoints: list[MissionWaypoint] | None = None,
     ) -> Image.Image:
         """Render the 4-gray MSFS 2024 flight debrief scorecard and EHLE ENU ground track."""
         img, draw, w, h = self._canvas(orientation)
@@ -950,6 +1267,8 @@ class EinkRenderer:
             map_box = (14, y + 24, cw - 14, y + 276)
             stats_box = (14, y + 286, cw - 14, cy_max - 8)
 
-        self._draw_msfs_track_map(draw, map_box, debrief)
-        self._draw_msfs_metrics(draw, stats_box, debrief)
+        self._draw_msfs_track_map(
+            draw, map_box, debrief, evaluation=evaluation, mission_waypoints=mission_waypoints
+        )
+        self._draw_msfs_metrics(draw, stats_box, debrief, evaluation=evaluation)
         return img

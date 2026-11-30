@@ -63,6 +63,7 @@
     <button id="einkSettingsBtn">E-Ink Settings</button>
     <button id="checklistsBtn">Checklists</button>
     <button id="msfsDebriefBtn">MSFS Debrief</button>
+    <button id="missionBriefBtn">Instructor Brief</button>
     <label><input id="offlineToggle" type="checkbox" /> Offline Mode</label>
     <label><input id="simFlash" type="checkbox" checked /> Sim E-Ink Flash</label>
     <button id="syncOfflineBtn">Sync Offline Pack</button>
@@ -196,6 +197,7 @@ const state = {
   cursor: 0,
   checklistIds: ["preflight", "engine_start", "runup_clutch", "hover_taxi", "takeoff", "landing", "shutdown", "emergency"],
   checklistIdx: 0,
+  missionIds: [],
   quizId: "",
   quizMeta: null,
   quizCorrectCount: 0,
@@ -483,8 +485,10 @@ async function fetchScreen(screenId, extra = {}) {
 }
 
 function renderOfflineScreen(screenId) {
-  if (screenId === "msfs_debrief") {
-    log("MSFS Debrief requires Online mode — returning to Desk Idle.");
+  if (screenId === "msfs_debrief" || screenId === "mission") {
+    log(screenId === "mission"
+      ? "Instructor Brief requires Online mode — returning to Desk Idle."
+      : "MSFS Debrief requires Online mode — returning to Desk Idle.");
     state.screen = "idle";
     screenId = "idle";
   }
@@ -748,6 +752,34 @@ async function handleSoftkey(idx) {
     if (idx === 1) { state.orientation = "landscape"; await fetchScreen("ehle_circuit"); }
     if (idx === 2) { state.orientation = "landscape"; await fetchScreen("cabri_limits"); }
     if (idx === 3) { state.orientation = "portrait"; await fetchScreen("home"); }
+  } else if (state.screen === "mission") {
+    if (idx === 0 && state.page > 0) { state.page--; await fetchScreen("mission"); }
+    if (idx === 1 && state.page + 1 < state.totalPages) { state.page++; await fetchScreen("mission"); }
+    if (idx === 2) {
+      if (!state.missionIds || state.missionIds.length === 0) {
+        const mResp = await fetch(apiUrl("/api/v1/missions"), { headers: authHeaders() });
+        if (mResp.ok) {
+          const mData = await mResp.json();
+          state.missionIds = (mData.missions || []).map(m => m.mission.id);
+        }
+      }
+      const missionId = state.missionIds[state.page];
+      if (missionId) {
+        const selResp = await fetch(apiUrl("/api/v1/missions/select"), {
+          method: "POST",
+          headers: { ...authHeaders(), "Content-Type": "application/json" },
+          body: JSON.stringify({ mission_id: missionId }),
+        });
+        if (selResp.ok) {
+          playChime("complete");
+          log(`Armed mission: ${missionId}`);
+        } else {
+          log(`Failed to arm mission (${selResp.status})`);
+        }
+      }
+      await fetchScreen("mission");
+    }
+    if (idx === 3) { state.orientation = "landscape"; state.page = 0; await fetchScreen("msfs_debrief"); }
   } else if (state.screen === "msfs_debrief") {
     if (idx === 0 && state.page > 0) { state.page--; await fetchScreen("msfs_debrief"); }
     if (idx === 1 && state.page + 1 < state.totalPages) { state.page++; await fetchScreen("msfs_debrief"); }
@@ -802,7 +834,31 @@ document.getElementById("openSettingsBtn").addEventListener("click", openSetting
 document.getElementById("closeSettingsBtn").addEventListener("click", closeSettingsModal);
 document.getElementById("einkSettingsBtn").addEventListener("click", () => { state.orientation = "portrait"; fetchScreen("settings"); });
 document.getElementById("checklistsBtn").addEventListener("click", () => { state.orientation = "portrait"; fetchScreen("checklist"); });
+async function openMissionBrief() {
+  if (state.offline) {
+    renderOfflineScreen("mission");
+    return;
+  }
+  const resp = await fetch(apiUrl("/api/v1/missions"), { headers: authHeaders() });
+  if (!resp.ok) {
+    log(`Failed to load missions (${resp.status})`);
+    if (resp.status === 401) openSettingsModal();
+    return;
+  }
+  const data = await resp.json();
+  state.missionIds = (data.missions || []).map(m => m.mission.id);
+  const targetId = data.armed_mission_id || data.recommended_mission_id;
+  const idx = state.missionIds.indexOf(targetId);
+  state.page = idx >= 0 ? idx : 0;
+  state.orientation = "landscape";
+  await fetchScreen("mission");
+}
+
 document.getElementById("msfsDebriefBtn").addEventListener("click", () => { state.orientation = "landscape"; state.page = 0; fetchScreen("msfs_debrief"); });
+document.getElementById("missionBriefBtn").addEventListener("click", () => {
+  if (state.offline) { renderOfflineScreen("mission"); return; }
+  withBusy("Loading Brief...", openMissionBrief);
+});
 document.getElementById("flipBtn").addEventListener("click", () => { state.orientation = state.orientation === "portrait" ? "landscape" : "portrait"; fetchScreen(state.screen); });
 document.getElementById("idleBtn").addEventListener("click", () => { state.orientation = "landscape"; fetchScreen("idle"); });
 document.getElementById("syncOfflineBtn").addEventListener("click", () => withBusy("Syncing Offline Pack...", syncOfflinePack));
@@ -810,7 +866,7 @@ document.getElementById("offlineToggle").addEventListener("change", (e) => { sta
 function encoderMenuSize(screenId) {
   if (screenId === "home") return 5;
   if (screenId === "checklist") return Math.max(1, state.totalPages);
-  if (screenId === "lesson" || screenId === "ptt" || screenId === "msfs_debrief") return 0;
+  if (screenId === "lesson" || screenId === "ptt" || screenId === "msfs_debrief" || screenId === "mission") return 0;
   if (screenId === "idle") return 0;
   return 4;
 }
@@ -871,6 +927,8 @@ document.getElementById("encPush").addEventListener("click", () => {
       } else {
         await handleSoftkey(3);
       }
+    } else if (state.screen === "mission") {
+      await handleSoftkey(2);
     } else if (state.screen === "msfs_debrief") {
       await handleSoftkey(2);
     } else if (state.screen === "ptt") {
