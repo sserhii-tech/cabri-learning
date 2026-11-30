@@ -483,6 +483,11 @@ async function fetchScreen(screenId, extra = {}) {
 }
 
 function renderOfflineScreen(screenId) {
+  if (screenId === "msfs_debrief") {
+    log("MSFS Debrief requires Online mode — returning to Desk Idle.");
+    state.screen = "idle";
+    screenId = "idle";
+  }
   const map = {
     ehle_circuit: ["ehle_circuit.epd", "4gray", "landscape"],
     cabri_limits: ["cabri_limits.epd", "1bit", "landscape"],
@@ -748,7 +753,7 @@ async function handleSoftkey(idx) {
     if (idx === 1 && state.page + 1 < state.totalPages) { state.page++; await fetchScreen("msfs_debrief"); }
     if (idx === 2) {
       if (state.offline) { log("Wi-Fi required for live PTT coach."); return; }
-      await triggerDemoCoachPtt("coach");
+      await triggerDemoCoachPtt("debrief", state.page);
     }
     if (idx === 3) { state.orientation = "portrait"; state.page = 0; await fetchScreen("home"); }
   } else if (state.screen === "ptt") {
@@ -956,16 +961,20 @@ function buildSilentWav16k(durationSec = 2.1) {
   ws(36, "data"); dv.setUint32(40, pcmLen, true);
   return new Uint8Array(out);
 }
-async function triggerDemoCoachPtt(mode = "coach") {
+async function triggerDemoCoachPtt(mode = "coach", flightIndex = null) {
   stopPcmAudio();
   drawEinkLoadingBanner(mode === "rt_drill" ? "Tower Responding..." : "Coach Thinking...");
-  const resp = await fetch(apiUrl(`/api/v1/voice/ptt?mode=${encodeURIComponent(mode)}`), {
+  const qs = new URLSearchParams({ mode });
+  if (flightIndex !== null) qs.set("flight_index", String(flightIndex));
+  const isDebrief = mode === "debrief";
+  const resp = await fetch(apiUrl(`/api/v1/voice/ptt?${qs.toString()}`), {
     method: "POST",
-    headers: { ...authHeaders(), "Content-Type": "audio/wav" },
-    body: buildSilentWav16k(2.1),
+    headers: isDebrief ? authHeaders() : { ...authHeaders(), "Content-Type": "audio/wav" },
+    body: isDebrief ? undefined : buildSilentWav16k(2.1),
   });
   if (!resp.ok) {
     log(`PTT coach error ${resp.status}`);
+    await fetchScreen(state.screen);
     return;
   }
   const data = await resp.json();
@@ -1054,13 +1063,16 @@ async function stopPtt() {
       } catch { log("Using fallback demo WAV payload."); }
     }
     const mode = state.rtMode ? "rt_drill" : "coach";
-    const resp = await fetch(apiUrl(`/api/v1/voice/ptt?mode=${mode}`), {
+    const qs = new URLSearchParams({ mode });
+    if (state.screen === "msfs_debrief") qs.set("flight_index", String(state.page));
+    const resp = await fetch(apiUrl(`/api/v1/voice/ptt?${qs.toString()}`), {
       method: "POST",
       headers: { ...authHeaders(), "Content-Type": "audio/wav" },
       body: wavBytes,
     });
     if (!resp.ok) {
       log(`PTT error ${resp.status}`);
+      await fetchScreen(state.screen);
       return;
     }
     const data = await resp.json();

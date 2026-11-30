@@ -118,11 +118,14 @@ class MsfsFlightStore:
         return records[0] if records else None
 
     def get_by_id(self, session_id: str) -> MsfsFlightDebrief | None:
-        """Load a specific flight debrief by validated session_id, or None if missing."""
+        """Load a specific flight debrief by validated session_id, or None if missing/corrupt."""
         target = self._session_path(session_id)
         if not target.exists():
             return None
-        return MsfsFlightDebrief.model_validate_json(target.read_text(encoding="utf-8"))
+        try:
+            return MsfsFlightDebrief.model_validate_json(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError, ValidationError):
+            return None
 
     def count(self) -> int:
         """Return the number of valid stored flight debriefs."""

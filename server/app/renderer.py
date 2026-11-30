@@ -689,6 +689,35 @@ class EinkRenderer:
         return img
 
 
+    def _truncate_to_width(
+        self,
+        draw: ImageDraw.ImageDraw,
+        text: str,
+        font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+        max_w: int,
+    ) -> str:
+        if max_w <= 0:
+            return ""
+        if draw.textbbox((0, 0), text, font=font)[2] <= max_w:
+            return text
+        ellipsis = "..."
+        trimmed = text
+        while trimmed and draw.textbbox((0, 0), trimmed + ellipsis, font=font)[2] > max_w:
+            trimmed = trimmed[:-1]
+        return (trimmed.rstrip() + ellipsis) if trimmed else ellipsis
+
+    def _draw_card_header_bar(
+        self,
+        draw: ImageDraw.ImageDraw,
+        box: tuple[int, int, int, int],
+        header_h: int,
+        fill: int,
+        radius: int = 8,
+    ) -> None:
+        x0, y0, x1, _ = box
+        draw.rounded_rectangle([x0, y0, x1, y0 + header_h], radius=radius, fill=fill)
+        draw.rectangle([x0, y0 + min(radius, header_h // 2), x1, y0 + header_h], fill=fill)
+
     def _draw_msfs_track_map(
         self,
         draw: ImageDraw.ImageDraw,
@@ -696,10 +725,10 @@ class EinkRenderer:
         debrief: MsfsFlightDebrief,
     ) -> None:
         x0, y0, x1, y1 = box
-        draw.rectangle([x0 + 2, y0 + 2, x1 - 2, y0 + 26], fill=170)
+        self._draw_card_header_bar(draw, box, 26, fill=170)
         draw.line([x0, y0 + 26, x1, y0 + 26], fill=0, width=2)
-        map_title = "EHLE RWY 05/23 (ENU)" if debrief.ehle.near_ehle else "GROUND TRACK (ENU)"
-        draw.text((x0 + 10, y0 + 6), map_title, fill=0, font=self.f_b_sm)
+        s_tag = ""
+        tag_w = 0
         if debrief.ehle.near_ehle:
             s_tag = (
                 f"RWY {debrief.ehle.inferred_rwy} {debrief.ehle.south_side_pct:.0f}%S"
@@ -707,7 +736,15 @@ class EinkRenderer:
                 else f"RWY {debrief.ehle.inferred_rwy}"
             )
             tb = draw.textbbox((0, 0), s_tag, font=self.f_xs)
+            tag_w = (tb[2] - tb[0]) + 14
             draw.text((x1 - (tb[2] - tb[0]) - 10, y0 + 7), s_tag, fill=0, font=self.f_xs)
+        raw_title = (
+            ("EHLE 05/23 (ENU)" if (x1 - x0) < 360 else "EHLE RWY 05/23 (ENU)")
+            if debrief.ehle.near_ehle
+            else "GROUND TRACK (ENU)"
+        )
+        map_title = self._truncate_to_width(draw, raw_title, self.f_b_sm, (x1 - x0) - 20 - tag_w)
+        draw.text((x0 + 10, y0 + 6), map_title, fill=0, font=self.f_b_sm)
 
         px0, py0, px1, py1 = x0 + 8, y0 + 32, x1 - 8, y1 - 26
         pts = debrief.track_enu_m
@@ -752,7 +789,9 @@ class EinkRenderer:
                 lx1 = max(px0 + 4, min(px1 - 28, c1[0] - 24))
                 ly1 = max(py0 + 2, min(py1 - 20, c1[1] + 6))
                 for lx, ly, tag in ((lx0, ly0, "05"), (lx1, ly1, "23")):
-                    draw.rectangle([lx - 2, ly, lx + 20, ly + 15], fill=255)
+                    tb = draw.textbbox((0, 0), tag, font=self.f_xs)
+                    tw, th = tb[2] - tb[0], tb[3] - tb[1]
+                    draw.rectangle([lx - 2, ly, lx + tw + 3, ly + th + 4], fill=255)
                     draw.text((lx, ly), tag, fill=0, font=self.f_xs)
 
         # North indicator
@@ -802,7 +841,7 @@ class EinkRenderer:
         debrief: MsfsFlightDebrief,
     ) -> None:
         x0, y0, x1, y1 = box
-        draw.rectangle([x0 + 2, y0 + 2, x1 - 2, y0 + 34], fill=0)
+        self._draw_card_header_bar(draw, box, 34, fill=0)
         env = debrief.envelope
         rwy_tag = f"RWY {debrief.ehle.inferred_rwy}" if debrief.ehle.near_ehle else (debrief.airport_icao or "SIM")
         draw.text((x0 + 10, y0 + 7), f"SCORE {debrief.overall_score}/100  |  {rwy_tag}", fill=255, font=self.f_b_sm)
@@ -834,12 +873,12 @@ class EinkRenderer:
             102,
             max((draw.textbbox((0, 0), f"{lbl}:", font=self.f_b_sm)[2] for lbl, _ in rows), default=88) + 18,
         )
-        val_max = 26 if (x1 - x0) < 340 else 42
+        val_max_w = max(60, (x1 - x0) - label_w - 10)
         for lbl, val in rows:
             if ry + 24 > y1 - 50:
                 break
             draw.text((x0 + 10, ry), f"{lbl}:", fill=0, font=self.f_b_sm)
-            draw.text((x0 + label_w, ry + 1), val[:val_max], fill=0, font=self.f_xs)
+            draw.text((x0 + label_w, ry + 1), self._truncate_to_width(draw, val, self.f_xs, val_max_w), fill=0, font=self.f_xs)
             draw.line([x0 + 8, ry + 22, x1 - 8, ry + 22], fill=170, width=1)
             ry += 25
 
@@ -876,8 +915,8 @@ class EinkRenderer:
             cw, cy_max = self._draw_softkeys(
                 draw, w, h, orientation, ["Prev Flt", "Next Flt", "PTT Coach", "Home"], active_idx=sk_active
             )
-            box = [16, y + 14, cw - 16, cy_max - 16]
-            draw.rectangle([18, y + 16, cw - 18, y + 58], fill=170)
+            box = (16, y + 14, cw - 16, cy_max - 16)
+            self._draw_card_header_bar(draw, box, 44, fill=170)
             draw.line([16, y + 58, cw - 16, y + 58], fill=0, width=2)
             draw.text((30, y + 26), "NO MSFS FLIGHTS SYNCED YET", fill=0, font=self.f_b_md)
             guide = (
@@ -902,7 +941,7 @@ class EinkRenderer:
 
         ts_short = debrief.started_at_utc[:16].replace("T", " ")
         meta_txt = f"{debrief.aircraft_title[:24]} | {debrief.duration_s:.0f}s ({debrief.airborne_s:.0f}s air) | {ts_short}Z"
-        draw.text((14, y + 2), meta_txt, fill=0, font=self.f_xs)
+        draw.text((14, y + 2), self._truncate_to_width(draw, meta_txt, self.f_xs, cw - 28), fill=0, font=self.f_xs)
 
         if orientation == "landscape":
             map_box = (12, y + 24, 336, cy_max - 10)

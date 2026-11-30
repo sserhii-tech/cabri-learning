@@ -344,26 +344,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def voice_ptt(
         request: Request,
         mode: str = Query(default="coach"),
+        flight_index: int | None = Query(default=None, ge=0),
+        session_id: str | None = Query(default=None),
         prof: ProfileConfig = Depends(resolve_profile),
     ):
         wav_bytes = await request.body()
-        duration_s = _wav_duration_seconds(wav_bytes)
-        if duration_s is not None and duration_s < 2.0:
-            raise HTTPException(
-                status_code=400,
-                detail=f"PTT audio too short ({duration_s:.1f}s < 2.0s minimum)",
-            )
+        if mode != "debrief":
+            duration_s = _wav_duration_seconds(wav_bytes)
+            if duration_s is not None and duration_s < 2.0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"PTT audio too short ({duration_s:.1f}s < 2.0s minimum)",
+                )
         progress, instructions = await _get_context(prof)
-        latest_flight = _msfs_for(prof).get_latest()
+        store = _msfs_for(prof)
+        if session_id:
+            try:
+                selected_flight = store.get_by_id(session_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if selected_flight is None:
+                raise HTTPException(status_code=404, detail=f"Flight not found: {session_id}")
+        elif flight_index is not None:
+            flights = store.list_debriefs(limit=50)
+            selected_flight = flights[min(flight_index, len(flights) - 1)] if flights else None
+        else:
+            selected_flight = store.get_latest()
+
         reply_text, pages = await gemini.answer_voice_ptt(
-            wav_bytes, mode, progress, instructions, latest_flight=latest_flight
+            wav_bytes, mode, progress, instructions, latest_flight=selected_flight
         )
         pcm = await gemini.synthesize_pcm16(reply_text)
         reply_id = uuid.uuid4().hex[:10]
         audio_id = uuid.uuid4().hex[:10]
         state["audio_clips"][audio_id] = pcm
+        reply_title = (
+            "EHLE RT DRILL"
+            if mode == "rt_drill"
+            else ("MSFS DEBRIEF" if mode == "debrief" else "COACH REPLY")
+        )
         state["ptt_replies"][reply_id] = {
-            "title": "EHLE RT DRILL" if mode == "rt_drill" else "COACH REPLY",
+            "title": reply_title,
             "pages": pages,
             "audio_id": audio_id,
         }
@@ -525,7 +546,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 idx = max(0, min(page, total_flights - 1))
                 debrief = flights[idx]
             return (
-                renderer.render_msfs_debrief(debrief, index=idx, total=total_flights, orientation=orientation),
+                renderer.render_msfs_debrief(
+                    debrief, index=idx, total=total_flights, orientation=orientation, cursor=cursor
+                ),
                 orientation,
                 "4gray",
                 max(1, total_flights),

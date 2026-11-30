@@ -302,6 +302,15 @@ class GeminiCoachService:
                     "## Phraseology Tip\n"
                     "- Good callsign & position. Always include QNH readback and south-side circuit direction."
                 )
+            elif mode == "debrief":
+                if latest_flight is not None:
+                    reply = _mock_flight_coach_reply(latest_flight)
+                else:
+                    reply = (
+                        "## MSFS Coach Debrief\n"
+                        "- No MSFS 2024 flights synced yet. Run msfs-companion and sync a Cabri G2 sortie.\n"
+                        "- Next drill: hold a 3 ft hover box <=1.5 m drift and vertical zero-drift set-down."
+                    )
             elif latest_flight is not None:
                 reply = _mock_flight_coach_reply(latest_flight)
             else:
@@ -312,16 +321,28 @@ class GeminiCoachService:
                 )
             return reply, paginate_markdown(reply)
 
-        mode_hint = (
-            "The student is practicing an EASA/Dutch Lelystad (EHLE) radio call. "
-            "Respond first with a realistic ATC readback, then 2 concise bullet coaching tips."
-            if mode == "rt_drill"
-            else "Listen to the student pilot's question or MSFS debrief and reply concisely for an e-ink screen."
-        )
-        parts = [
-            {"text": mode_hint},
-            {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav_bytes).decode("ascii")}},
-        ]
+        if mode == "debrief":
+            debrief_prompt = (
+                "Give a concise, encouraging post-flight debrief of the student's synced MSFS 2024 Cabri G2 "
+                "telemetry above: 1 clear strength, 1-2 specific metric callouts (NR, MAP, VRS, hover drift, "
+                "or touchdown), and 1 actionable drill for the next EHLE sortie. Format as short bullets for "
+                "an 800x480 e-ink screen."
+                if latest_flight is not None
+                else "No MSFS 2024 flight telemetry is synced yet. Give 3 concise bullet tips for a Cabri G2 "
+                "hover and south-side circuit sortie at EHLE."
+            )
+            parts: list[dict] = [{"text": debrief_prompt}]
+        else:
+            mode_hint = (
+                "The student is practicing an EASA/Dutch Lelystad (EHLE) radio call. "
+                "Respond first with a realistic ATC readback, then 2 concise bullet coaching tips."
+                if mode == "rt_drill"
+                else "Listen to the student pilot's question or MSFS debrief and reply concisely for an e-ink screen."
+            )
+            parts = [
+                {"text": mode_hint},
+                {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav_bytes).decode("ascii")}},
+            ]
         data = await self._call_gemini(
             parts,
             self._build_system_prompt(instructions, progress, latest_flight=latest_flight),

@@ -500,3 +500,157 @@ def test_msfs_debrief_renderer_screen_and_emulator(tmp_path: Path):
     assert "msfs_debrief" in emu.text
     assert "triggerDemoCoachPtt" in emu.text
     assert "buildSilentWav16k" in emu.text
+async def test_msfs_debrief_mode_selected_flight_and_quiz_telemetry(tmp_path: Path):
+    debrief = MsfsFlightDebrief.model_validate(
+        _sample_debrief(session_id="20261130-130000-sel", score=89, weak_spots=["NR stability on flare"])
+    )
+
+    # 1. Live HTTP mode: mode="debrief" sends text-only prompt (no silent WAV inlineData) + quiz injects telemetry
+    captured_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured_bodies.append(body)
+        if "quiz me:" in body["contents"][0]["parts"][0]["text"]:
+            quiz_json = json.dumps(
+                {
+                    "topic": "MSFS Quiz",
+                    "questions": [
+                        {
+                            "id": 1,
+                            "stem": "Cabri NR green arc?",
+                            "options": {"A": "470-510", "B": "515-540", "C": "550-580", "D": "400-450"},
+                            "correct": "B",
+                            "explanation": "515-540 RPM.",
+                            "concept": "NR green arc",
+                        }
+                    ],
+                }
+            )
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": f"<quiz_json>{quiz_json}</quiz_json>"}]}}]},
+            )
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "## Debrief\nSolid NR discipline at EHLE."}]}}]},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        live_svc = GeminiCoachService(
+            api_key="test-key", model="gemini-test", tts_model="tts-test", allow_mock=False, client=http_client
+        )
+        reply, _ = await live_svc.answer_voice_ptt(
+            b"",
+            "debrief",
+            ProgressLog(next_day=6),
+            "Base instructions",
+            latest_flight=debrief,
+        )
+        assert "Solid NR discipline" in reply
+        quiz = await live_svc.generate_quiz(
+            ProgressLog(next_day=6), "Base instructions", count=1, latest_flight=debrief
+        )
+        assert len(quiz.questions) == 1
+
+    assert len(captured_bodies) == 2
+    debrief_parts = captured_bodies[0]["contents"][0]["parts"]
+    assert len(debrief_parts) == 1 and "inlineData" not in debrief_parts[0]
+    assert "20261130-130000-sel" in captured_bodies[0]["systemInstruction"]["parts"][0]["text"]
+    assert "Latest MSFS 2024 Flight Telemetry" in captured_bodies[1]["systemInstruction"]["parts"][0]["text"]
+    assert "NR stability on flare" in captured_bodies[1]["systemInstruction"]["parts"][0]["text"]
+
+    # 2. API mode=debrief accepts empty body and targets selected flight via flight_index / session_id
+    client, headers = _make_client(tmp_path)
+    client.post(
+        "/api/v1/flights/debrief",
+        json=_sample_debrief(session_id="flt-older-id", started_at_utc="2026-11-30T08:00:00Z", score=71),
+        headers=headers,
+    )
+    client.post(
+        "/api/v1/flights/debrief",
+        json=_sample_debrief(session_id="flt-newer-id", started_at_utc="2026-11-30T12:00:00Z", score=94),
+        headers=headers,
+    )
+
+    resp_idx1 = client.post("/api/v1/voice/ptt?mode=debrief&flight_index=1", content=b"", headers=headers)
+    assert resp_idx1.status_code == 200
+    assert "flt-older-id" in resp_idx1.json()["transcript_summary"]
+    assert "71/100" in resp_idx1.json()["transcript_summary"]
+
+    resp_sid = client.post("/api/v1/voice/ptt?mode=debrief&session_id=flt-older-id", content=b"", headers=headers)
+    assert resp_sid.status_code == 200
+    assert "flt-older-id" in resp_sid.json()["transcript_summary"]
+
+    assert client.post("/api/v1/voice/ptt?mode=debrief&session_id=.bad", content=b"", headers=headers).status_code == 400
+    assert client.post("/api/v1/voice/ptt?mode=debrief&session_id=missing", content=b"", headers=headers).status_code == 404
+
+    # Regular voice mode still rejects <2.0s WAV
+    assert client.post("/api/v1/voice/ptt?mode=coach", content=_make_wav(0.5), headers=headers).status_code == 400
+
+
+def test_corrupt_flight_json_get_by_id_returns_404_not_400(tmp_path: Path):
+    client, headers = _make_client(tmp_path)
+    flights_dir = tmp_path / "profiles" / "alice" / "msfs_flights"
+    flights_dir.mkdir(parents=True, exist_ok=True)
+    (flights_dir / "corrupt-flt.json").write_text("{broken json", encoding="utf-8")
+
+    store = MsfsFlightStore(tmp_path / "profiles" / "alice")
+    assert store.get_by_id("corrupt-flt") is None
+
+    assert client.get("/api/v1/flights/corrupt-flt", headers=headers).status_code == 404
+    assert client.get("/api/v1/flights/.hidden", headers=headers).status_code == 400
+
+
+def test_conditional_github_sync_only_when_new_weak_spots_added(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from app.github_sync import GithubSyncService
+
+    push_calls: list[list[str]] = []
+    real_push = GithubSyncService.push_progress
+
+    async def _spy_push(self, local_update: ProgressLog):
+        push_calls.append(list(local_update.weak_spots_to_drill))
+        merged, _ = await real_push(self, local_update)
+        return merged, True
+
+    monkeypatch.setattr(GithubSyncService, "push_progress", _spy_push)
+
+    client, headers = _make_client(tmp_path)
+    d1 = _sample_debrief(session_id="gh-sync-1", weak_spots=["Hover box drift control"])
+    r1 = client.post("/api/v1/flights/debrief", json=d1, headers=headers)
+    assert r1.status_code == 200
+    assert r1.json()["weak_spots_added"] == 1
+    assert r1.json()["synced_github"] is True
+    assert len(push_calls) == 1
+
+    # Duplicate weak spot should NOT trigger another GitHub push
+    r2 = client.post("/api/v1/flights/debrief", json=d1, headers=headers)
+    assert r2.status_code == 200
+    assert r2.json()["weak_spots_added"] == 0
+    assert r2.json()["synced_github"] is False
+    assert len(push_calls) == 1
+
+    # merge_weak_spots=false should NOT trigger GitHub push
+    d3 = _sample_debrief(session_id="gh-sync-2", weak_spots=["Another new spot"])
+    r3 = client.post("/api/v1/flights/debrief?merge_weak_spots=false", json=d3, headers=headers)
+    assert r3.status_code == 200
+    assert r3.json()["synced_github"] is False
+    assert len(push_calls) == 1
+
+
+def test_msfs_debrief_cursor_forwarding_and_long_values(tmp_path: Path):
+    client, headers = _make_client(tmp_path)
+    long_debrief = _sample_debrief(
+        session_id="long-text-flt",
+        score=88,
+        weak_spots=["Very long weak spot description covering cyclic control, pedal coordination, and EHLE south-side circuit altitude"],
+    )
+    long_debrief["aircraft_title"] = "Guimbal Cabri G2 Super Long Variant Name Edition 2026"
+    long_debrief["touchdowns"][0]["grade"] = "hard-drifting-bounce"
+    client.post("/api/v1/flights/debrief", json=long_debrief, headers=headers)
+
+    base = client.get("/api/v1/screen/msfs_debrief?orientation=landscape&page=0", headers=headers)
+    with_cursor = client.get("/api/v1/screen/msfs_debrief?orientation=landscape&page=0&cursor=2", headers=headers)
+    assert base.status_code == 200 and with_cursor.status_code == 200
+    assert len(base.content) == FRAME_BYTES_4GRAY == len(with_cursor.content)
+    assert base.content != with_cursor.content
