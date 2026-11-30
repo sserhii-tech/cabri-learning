@@ -255,3 +255,19 @@ Because the project spans three clean subsystems, implementation proceeds in **3
 3. **Phase 3 — 3D-Printed Enclosure & Dock (`enclosure/`)**
    - Parametric OpenSCAD models + tolerance test prints (screen pocket, button spacing, EC11 shaft clearance, heat-set insert bosses, magnetic USB-C dock channel).
    - Perfboard bezel soldering, final clamshell assembly, drop/bag flex check, and full gift-readiness walkthrough.
+
+
+---
+
+## 10. Phase 2 Addendum: MSFS 2024 Companion Integration
+
+`cabri-bridge` integrates directly with the **`msfs-companion`** SimConnect telemetry recorder (`v1.0` contract) to turn real Cabri G2 simulator sorties into e-ink scorecards, weak-spot drills, and telemetry-grounded PTT coaching:
+
+- **Flight Debrief Ingestion & Per-Profile Storage (`server/app/msfs_store.py`):**
+  - `POST /api/v1/flights/debrief?merge_weak_spots=true` accepts `FlightDebriefPayload` (`schema_version = "1.0"`, parsed via `MsfsFlightDebrief` with `ConfigDict(extra="ignore")`), validates `session_id` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z`), writes atomically to `data/profiles/<profile_id>/msfs_flights/<session_id>.json` (retaining up to 50 newest flights by `started_at_utc`), and merges normalized `detected_weak_spots` into the target profile's `progress_log.json` (and GitHub when enabled).
+  - Read routes: `GET /api/v1/flights?limit=20`, `GET /api/v1/flights/latest`, `GET /api/v1/flights/{session_id}`, plus additive `msfs_flight_count` and `latest_msfs_score` fields on `GET /api/v1/health`.
+- **4-Gray E-Ink Flight Scorecard (`msfs_debrief`):**
+  - `GET /api/v1/screen/msfs_debrief?orientation=landscape|portrait&page=0` renders a `4gray` (`96,000` byte) scorecard featuring an isotropic **EHLE RWY 05/23** centerline + ENU ground/airborne track plot, **NR / MAP / Torque / VRS / Wind / Touchdowns / Hover** summary metrics, weak spots, and softkeys `["Prev Flt", "Next Flt", "PTT Coach", "Home"]` (`X-Total-Pages = max(1, total_flights)`).
+  - `/emulator` adds an **MSFS Debrief** toolbar button with `S1/S2` & `EC11` flight paging and `S3` / knob-push telemetry PTT debrief.
+- **Telemetry-Aware PTT Coaching & Study Context (`server/app/gemini_service.py`):**
+  - `POST /api/v1/voice/ptt` (as well as lesson/quiz generation) automatically injects the active profile's latest `MsfsFlightDebrief` (`coach_prompt_context`, NR/MAP/VRS/touchdown/hover metrics, and detected weak spots) into Gemini system prompts and telemetry-grounded mock coach responses.
