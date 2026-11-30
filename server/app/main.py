@@ -15,6 +15,7 @@ from app.models import (
     LessonCompleteRequest,
     LessonData,
     LessonPrepareRequest,
+    MsfsFlightDebrief,
     Orientation,
     PixelFormat,
     ProfileConfig,
@@ -26,12 +27,29 @@ from app.models import (
     QuizHistoryItem,
     QuizSubmitRequest,
 )
+from app.msfs_store import MsfsFlightStore
 from app.offline_packer import OfflinePacker
 from app.profiles import ProfileStore
 from app.renderer import EinkRenderer
 from app.upstream_sync import UpstreamSyncService
 
 STATIC_DIR = Path(__file__).parent / "static"
+
+
+def _normalize_weak_spots(spots: list[str]) -> list[str]:
+    """Trim, collapse whitespace, and deduplicate detected weak-spot strings."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in spots:
+        norm = " ".join(raw.split()).strip()
+        if not norm:
+            continue
+        key = norm.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(norm[:160])
+    return out
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -93,6 +111,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def _checklists_for(prof: ProfileConfig) -> ChecklistStore:
         return ChecklistStore(profile_store.profile_dir(prof.id))
 
+    def _msfs_for(prof: ProfileConfig) -> MsfsFlightStore:
+        return MsfsFlightStore(profile_store.profile_dir(prof.id))
+
     async def _get_context(prof: ProfileConfig) -> tuple[ProgressLog, str]:
         default_prog, instructions = await upstream.get_instructions_and_default()
         fallback = default_prog if prof.sync_github else ProgressLog(completed_days=[], next_day=1)
@@ -127,6 +148,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         progress, _ = await _get_context(prof)
         wx = await weather_svc.get_weather()
         man = _packer_for(prof).get_manifest()
+        flight_store = _msfs_for(prof)
+        latest_flight = flight_store.get_latest()
         return {
             "ok": True,
             "active_profile_id": prof.id,
@@ -135,6 +158,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "completed_count": len(progress.completed_days),
             "ehle_rwy": f"{wx.active_rwy} {wx.circuit_dir}",
             "offline_bundle_version": man.version if man else None,
+            "msfs_flight_count": flight_store.count(),
+            "latest_msfs_score": latest_flight.overall_score if latest_flight else None,
         }
 
     @app.get("/api/v1/profiles", dependencies=[Depends(require_token)])
@@ -185,7 +210,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         cached: LessonData | None = state["lessons"].get(prof.id)
         if not req.force_refresh and cached and cached.day == progress.next_day:
             return {"day": cached.day, "title": cached.title, "pages": len(cached.pages), "cached": True}
-        lesson = await gemini.generate_lesson(progress, instructions)
+        latest_flight = _msfs_for(prof).get_latest()
+        lesson = await gemini.generate_lesson(progress, instructions, latest_flight=latest_flight)
         state["lessons"][prof.id] = lesson
         return {"day": lesson.day, "title": lesson.title, "pages": len(lesson.pages), "cached": False}
 
@@ -205,7 +231,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/quiz/generate", dependencies=[Depends(require_token)])
     async def quiz_generate(req: QuizGenerateRequest, prof: ProfileConfig = Depends(resolve_profile)):
         progress, instructions = await _get_context(prof)
-        quiz = await gemini.generate_quiz(progress, instructions, count=req.count)
+        latest_flight = _msfs_for(prof).get_latest()
+        quiz = await gemini.generate_quiz(progress, instructions, count=req.count, latest_flight=latest_flight)
         quiz_id = uuid.uuid4().hex[:10]
         state["quizzes"][quiz_id] = quiz
         return {
@@ -242,6 +269,68 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         merged, synced = await _github_for(prof).push_progress(updated)
         return {"ok": True, "synced_github": synced, "weak_spots_count": len(merged.weak_spots_to_drill)}
 
+    @app.post("/api/v1/flights/debrief", dependencies=[Depends(require_token)])
+    async def ingest_flight_debrief(
+        debrief: MsfsFlightDebrief,
+        merge_weak_spots: bool = Query(default=True),
+        prof: ProfileConfig = Depends(resolve_profile),
+    ):
+        store = _msfs_for(prof)
+        saved = store.save(debrief)
+
+        weak_spots_added = 0
+        synced_github = False
+        if merge_weak_spots:
+            normalized = _normalize_weak_spots(saved.detected_weak_spots)
+            if normalized:
+                progress, _ = await _get_context(prof)
+                existing_keys = {" ".join(s.split()).lower() for s in progress.weak_spots_to_drill if s.strip()}
+                new_spots = [spot for spot in normalized if spot.lower() not in existing_keys]
+                weak_spots_added = len(new_spots)
+                if new_spots:
+                    updated = progress.model_copy(
+                        update={"weak_spots_to_drill": [*progress.weak_spots_to_drill, *new_spots]}
+                    )
+                    _, synced_github = await _github_for(prof).push_progress(updated)
+
+        return {
+            "ok": True,
+            "session_id": saved.session_id,
+            "profile_id": prof.id,
+            "overall_score": saved.overall_score,
+            "weak_spots_added": weak_spots_added,
+            "synced_github": synced_github,
+            "total_flights": store.count(),
+        }
+
+    @app.get("/api/v1/flights", dependencies=[Depends(require_token)])
+    async def list_flights(
+        limit: int = Query(default=20, ge=1, le=50),
+        prof: ProfileConfig = Depends(resolve_profile),
+    ):
+        summaries = _msfs_for(prof).list_summaries(limit=limit)
+        return {
+            "profile_id": prof.id,
+            "flights": [s.model_dump() for s in summaries],
+        }
+
+    @app.get("/api/v1/flights/latest", dependencies=[Depends(require_token)])
+    async def get_latest_flight(prof: ProfileConfig = Depends(resolve_profile)):
+        latest = _msfs_for(prof).get_latest()
+        if latest is None:
+            raise HTTPException(status_code=404, detail="No MSFS flights recorded for this profile")
+        return latest
+
+    @app.get("/api/v1/flights/{session_id}", dependencies=[Depends(require_token)])
+    async def get_flight_by_id(session_id: str, prof: ProfileConfig = Depends(resolve_profile)):
+        try:
+            flight = _msfs_for(prof).get_by_id(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if flight is None:
+            raise HTTPException(status_code=404, detail=f"Flight not found: {session_id}")
+        return flight
+
     def _wav_duration_seconds(data: bytes) -> float | None:
         if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
             return None
@@ -265,7 +354,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 detail=f"PTT audio too short ({duration_s:.1f}s < 2.0s minimum)",
             )
         progress, instructions = await _get_context(prof)
-        reply_text, pages = await gemini.answer_voice_ptt(wav_bytes, mode, progress, instructions)
+        latest_flight = _msfs_for(prof).get_latest()
+        reply_text, pages = await gemini.answer_voice_ptt(
+            wav_bytes, mode, progress, instructions, latest_flight=latest_flight
+        )
         pcm = await gemini.synthesize_pcm16(reply_text)
         reply_id = uuid.uuid4().hex[:10]
         audio_id = uuid.uuid4().hex[:10]
@@ -372,7 +464,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if screen_id == "lesson":
             lesson: LessonData | None = state["lessons"].get(prof.id)
             if lesson is None or lesson.day != progress.next_day:
-                lesson = await gemini.generate_lesson(progress, instructions)
+                latest_flight = _msfs_for(prof).get_latest()
+                lesson = await gemini.generate_lesson(progress, instructions, latest_flight=latest_flight)
                 state["lessons"][prof.id] = lesson
             return renderer.render_lesson_page(lesson, page, orientation), orientation, "1bit", len(lesson.pages), ""
         if screen_id == "quiz_q":
@@ -422,6 +515,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return renderer.render_cabri_flows(orientation, cursor=cursor), orientation, "1bit", 1, ""
         if screen_id == "weak_spots":
             return renderer.render_weak_spots(progress, orientation, cursor=cursor), orientation, "1bit", 1, ""
+        if screen_id == "msfs_debrief":
+            flights = _msfs_for(prof).list_debriefs(limit=50)
+            total_flights = len(flights)
+            if total_flights == 0:
+                debrief = None
+                idx = 0
+            else:
+                idx = max(0, min(page, total_flights - 1))
+                debrief = flights[idx]
+            return (
+                renderer.render_msfs_debrief(debrief, index=idx, total=total_flights, orientation=orientation),
+                orientation,
+                "4gray",
+                max(1, total_flights),
+                "",
+            )
         if screen_id == "checklist":
             try:
                 cl = get_checklist(list_id or CABRI_CHECKLISTS[0].id)
@@ -481,12 +590,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if man is None:
             progress, instructions = await _get_context(prof)
             wx = await weather_svc.get_weather()
+            latest_flight = _msfs_for(prof).get_latest()
             lesson: LessonData | None = state["lessons"].get(prof.id)
             if lesson is None or lesson.day != progress.next_day:
-                lesson = await gemini.generate_lesson(progress, instructions)
+                lesson = await gemini.generate_lesson(progress, instructions, latest_flight=latest_flight)
                 state["lessons"][prof.id] = lesson
-            q1 = await gemini.generate_quiz(progress, instructions, count=10)
-            q2 = await gemini.generate_quiz(progress, instructions, count=10)
+            q1 = await gemini.generate_quiz(progress, instructions, count=10, latest_flight=latest_flight)
+            q2 = await gemini.generate_quiz(progress, instructions, count=10, latest_flight=latest_flight)
             man = packer.build_bundle(progress, wx, lesson, [q1, q2])
         return man
 

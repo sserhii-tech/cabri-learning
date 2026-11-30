@@ -1,11 +1,12 @@
 import re
 from typing import Literal
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 Orientation = Literal["portrait", "landscape"]
 PixelFormat = Literal["1bit", "4gray"]
 PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
+SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
 
 class QuizHistoryItem(BaseModel):
@@ -127,3 +128,119 @@ class ProfileSummary(ProfileConfig):
     next_day: int = 1
     completed_count: int = 0
     active: bool = False
+
+
+class MsfsTrackPointENU(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    t_rel_s: float
+    east_m: float
+    north_m: float
+    skid_agl_ft: float = 0.0
+    ias_kt: float = 0.0
+    phase: str = "ground"
+
+
+class MsfsTouchdownEvent(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    t_rel_s: float = 0.0
+    vertical_speed_fpm: float = 0.0
+    groundspeed_kt: float = 0.0
+    lateral_speed_kt: float = 0.0
+    pitch_deg: float = 0.0
+    bank_deg: float = 0.0
+    grade: str = "smooth"
+
+
+class MsfsHoverSegment(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    start_s: float = 0.0
+    end_s: float = 0.0
+    duration_s: float = 0.0
+    kind: str = "spot_hover"
+    mean_skid_agl_ft: float = 0.0
+    std_skid_agl_ft: float = 0.0
+    min_skid_agl_ft: float = 0.0
+    max_skid_agl_ft: float = 0.0
+    mean_drift_radius_m: float = 0.0
+    max_drift_radius_m: float = 0.0
+    box_ew_m: float = 0.0
+    box_ns_m: float = 0.0
+    heading_span_deg: float = 0.0
+    cyclic_workload_std: float = 0.0
+    pedal_workload_std: float = 0.0
+    score: int = Field(default=100, ge=0, le=100)
+
+
+class MsfsEnvelopeSummary(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    nr_min_rpm: float = 0.0
+    nr_max_rpm: float = 0.0
+    nr_in_green_pct: float = 100.0
+    nr_low_events: int = 0
+    nr_high_events: int = 0
+    vrs_risk_events: int = 0
+    vrs_risk_seconds: float = 0.0
+    max_map_inhg: float = 0.0
+    max_torque_ft_lb: float = 0.0
+    max_wind_kt: float = 0.0
+    wind_limit_exceeded: bool = False
+    autorotation_seconds: float = 0.0
+    skid_bounce_count: int = 0
+
+
+class MsfsEhleSummary(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    near_ehle: bool = False
+    min_distance_nm: float | None = None
+    inferred_rwy: Literal["05", "23", "unknown"] = "unknown"
+    south_side_pct: float | None = None
+    max_agl_ft: float = 0.0
+
+
+class MsfsFlightDebrief(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    schema_version: str = "1.0"
+    session_id: str
+    started_at_utc: str
+    ended_at_utc: str
+    duration_s: float = Field(ge=0.0)
+    airborne_s: float = 0.0
+    aircraft_title: str = "Cabri G2"
+    airport_icao: str | None = None
+    overall_score: int = Field(ge=0, le=100)
+    phase_seconds: dict[str, float] = Field(default_factory=dict)
+    hover_segments: list[MsfsHoverSegment] = Field(default_factory=list)
+    touchdowns: list[MsfsTouchdownEvent] = Field(default_factory=list)
+    envelope: MsfsEnvelopeSummary = Field(default_factory=MsfsEnvelopeSummary)
+    ehle: MsfsEhleSummary = Field(default_factory=MsfsEhleSummary)
+    detected_weak_spots: list[str] = Field(default_factory=list)
+    coach_prompt_context: str = ""
+    track_enu_m: list[MsfsTrackPointENU] = Field(default_factory=list)
+
+    @field_validator("session_id")
+    @classmethod
+    def validate_session_id(cls, v: str) -> str:
+        if not SESSION_ID_RE.fullmatch(v):
+            raise ValueError("session_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\\Z")
+        return v
+
+
+class MsfsFlightSummary(BaseModel):
+    session_id: str
+    started_at_utc: str
+    ended_at_utc: str
+    duration_s: float
+    airborne_s: float
+    aircraft_title: str
+    airport_icao: str | None = None
+    overall_score: int
+    inferred_rwy: str = "unknown"
+    weak_spot_count: int = 0
+    touchdown_count: int = 0
+    hover_count: int = 0

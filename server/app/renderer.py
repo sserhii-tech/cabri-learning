@@ -4,7 +4,54 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 from app.checklists import ChecklistDefinition
 from app.epd_pack import encode_frame
-from app.models import EhleWeather, LessonData, Orientation, PixelFormat, ProfileConfig, ProgressLog, QuizData
+from app.models import EhleWeather, LessonData, MsfsFlightDebrief, Orientation, PixelFormat, ProfileConfig, ProgressLog, QuizData
+
+
+def _clip_segment(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    xmin: float,
+    ymin: float,
+    xmax: float,
+    ymax: float,
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """Liang-Barsky line clipping against an axis-aligned viewport rectangle."""
+    dx = x1 - x0
+    dy = y1 - y0
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, x0 - xmin), (dx, xmax - x0), (-dy, y0 - ymin), (dy, ymax - y0)):
+        if abs(p) < 1e-9:
+            if q < 0.0:
+                return None
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return None
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return None
+                if r < t1:
+                    t1 = r
+    return (
+        (int(round(x0 + t0 * dx)), int(round(y0 + t0 * dy))),
+        (int(round(x0 + t1 * dx)), int(round(y0 + t1 * dy))),
+    )
+
+
+def _pick_scale_bar_m(m_per_px: float, max_px: int = 84) -> tuple[int, int]:
+    """Select a crisp round meter scale bar length fitting within max_px."""
+    for meters in (2000, 1000, 500, 250, 100, 50, 25, 10):
+        px = int(round(meters / max(1e-6, m_per_px)))
+        if 28 <= px <= max_px:
+            return meters, px
+    meters = 100
+    px = max(24, min(max_px, int(round(meters / max(1e-6, m_per_px)))))
+    return meters, px
 
 FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -641,3 +688,229 @@ class EinkRenderer:
         )
         return img
 
+
+    def _draw_msfs_track_map(
+        self,
+        draw: ImageDraw.ImageDraw,
+        box: tuple[int, int, int, int],
+        debrief: MsfsFlightDebrief,
+    ) -> None:
+        x0, y0, x1, y1 = box
+        draw.rectangle([x0 + 2, y0 + 2, x1 - 2, y0 + 26], fill=170)
+        draw.line([x0, y0 + 26, x1, y0 + 26], fill=0, width=2)
+        map_title = "EHLE RWY 05/23 (ENU)" if debrief.ehle.near_ehle else "GROUND TRACK (ENU)"
+        draw.text((x0 + 10, y0 + 6), map_title, fill=0, font=self.f_b_sm)
+        if debrief.ehle.near_ehle:
+            s_tag = (
+                f"RWY {debrief.ehle.inferred_rwy} {debrief.ehle.south_side_pct:.0f}%S"
+                if debrief.ehle.south_side_pct is not None
+                else f"RWY {debrief.ehle.inferred_rwy}"
+            )
+            tb = draw.textbbox((0, 0), s_tag, font=self.f_xs)
+            draw.text((x1 - (tb[2] - tb[0]) - 10, y0 + 7), s_tag, fill=0, font=self.f_xs)
+
+        px0, py0, px1, py1 = x0 + 8, y0 + 32, x1 - 8, y1 - 26
+        pts = debrief.track_enu_m
+        xs = [p.east_m for p in pts]
+        ys = [p.north_m for p in pts]
+        if debrief.ehle.near_ehle:
+            if not xs:
+                xs, ys = [-700.0, 700.0], [-700.0, 700.0]
+            elif max(max(abs(v) for v in xs), max(abs(v) for v in ys)) <= 3500.0:
+                xs = [*xs, 0.0]
+                ys = [*ys, 0.0]
+        elif not xs:
+            xs, ys = [-200.0, 200.0], [-200.0, 200.0]
+
+        min_e, max_e = min(xs), max(xs)
+        min_n, max_n = min(ys), max(ys)
+        span_e = max(120.0, max_e - min_e) * 1.28
+        span_n = max(120.0, max_n - min_n) * 1.28
+        mid_e = (min_e + max_e) * 0.5
+        mid_n = (min_n + max_n) * 0.5
+        vw = max(40, px1 - px0)
+        vh = max(40, py1 - py0)
+        m_per_px = max(span_e / vw, span_n / vh)
+        cx_px = (px0 + px1) * 0.5
+        cy_px = (py0 + py1) * 0.5
+
+        def to_px(e_m: float, n_m: float) -> tuple[float, float]:
+            return cx_px + (e_m - mid_e) / m_per_px, cy_px - (n_m - mid_n) / m_per_px
+
+        if debrief.ehle.near_ehle:
+            rad = math.radians(49.0)
+            re, rn = math.sin(rad), math.cos(rad)
+            r0 = to_px(-1350.0 * re, -1350.0 * rn)
+            r1 = to_px(1350.0 * re, 1350.0 * rn)
+            clipped = _clip_segment(r0[0], r0[1], r1[0], r1[1], px0 + 4, py0 + 4, px1 - 4, py1 - 4)
+            if clipped:
+                c0, c1 = clipped
+                draw.line([c0, c1], fill=85, width=9)
+                draw.line([c0, c1], fill=255, width=2)
+                lx0 = max(px0 + 4, min(px1 - 28, c0[0] + 6))
+                ly0 = max(py0 + 2, min(py1 - 20, c0[1] - 22))
+                lx1 = max(px0 + 4, min(px1 - 28, c1[0] - 24))
+                ly1 = max(py0 + 2, min(py1 - 20, c1[1] + 6))
+                for lx, ly, tag in ((lx0, ly0, "05"), (lx1, ly1, "23")):
+                    draw.rectangle([lx - 2, ly, lx + 20, ly + 15], fill=255)
+                    draw.text((lx, ly), tag, fill=0, font=self.f_xs)
+
+        # North indicator
+        nx, ny = px0 + 12, py0 + 6
+        draw.text((nx - 4, ny), "N", fill=85, font=self.f_xs)
+        draw.line([(nx, ny + 15), (nx, ny + 32)], fill=85, width=2)
+        draw.polygon([(nx, ny + 13), (nx - 4, ny + 20), (nx + 4, ny + 20)], fill=85)
+
+        if len(pts) >= 2:
+            for i in range(len(pts) - 1):
+                a, b = pts[i], pts[i + 1]
+                ax, ay = to_px(a.east_m, a.north_m)
+                bx, by = to_px(b.east_m, b.north_m)
+                seg = _clip_segment(ax, ay, bx, by, px0 + 2, py0 + 2, px1 - 2, py1 - 2)
+                if seg:
+                    on_ground = a.phase == "ground" and b.phase == "ground"
+                    draw.line([seg[0], seg[1]], fill=(85 if on_ground else 0), width=(2 if on_ground else 3))
+
+        if pts:
+            sx, sy = to_px(pts[0].east_m, pts[0].north_m)
+            if px0 <= sx <= px1 and py0 <= sy <= py1:
+                ix, iy = int(round(sx)), int(round(sy))
+                draw.ellipse([ix - 4, iy - 4, ix + 4, iy + 4], fill=255, outline=0, width=2)
+            ex, ey = to_px(pts[-1].east_m, pts[-1].north_m)
+            if px0 <= ex <= px1 and py0 <= ey <= py1:
+                ix, iy = int(round(ex)), int(round(ey))
+                draw.ellipse([ix - 4, iy - 4, ix + 4, iy + 4], fill=0, outline=0, width=1)
+        else:
+            draw.text((px0 + 26, (py0 + py1) // 2 - 8), "No ENU track points", fill=85, font=self.f_sm)
+
+        # Bottom scale bar + legend
+        draw.line([x0, y1 - 24, x1, y1 - 24], fill=170, width=1)
+        meters, bar_px = _pick_scale_bar_m(m_per_px)
+        bx0, by = x0 + 10, y1 - 9
+        draw.line([(bx0, by - 4), (bx0, by), (bx0 + bar_px, by), (bx0 + bar_px, by - 4)], fill=0, width=2)
+        draw.text((bx0 + bar_px + 5, y1 - 20), f"{meters}m", fill=0, font=self.f_xs)
+        leg = "Blk=Air Gry=Gnd"
+        lb = draw.textbbox((0, 0), leg, font=self.f_xs)
+        draw.text((x1 - (lb[2] - lb[0]) - 8, y1 - 20), leg, fill=85, font=self.f_xs)
+
+        draw.rounded_rectangle([x0, y0, x1, y1], radius=8, outline=0, width=2)
+
+    def _draw_msfs_metrics(
+        self,
+        draw: ImageDraw.ImageDraw,
+        box: tuple[int, int, int, int],
+        debrief: MsfsFlightDebrief,
+    ) -> None:
+        x0, y0, x1, y1 = box
+        draw.rectangle([x0 + 2, y0 + 2, x1 - 2, y0 + 34], fill=0)
+        env = debrief.envelope
+        rwy_tag = f"RWY {debrief.ehle.inferred_rwy}" if debrief.ehle.near_ehle else (debrief.airport_icao or "SIM")
+        draw.text((x0 + 10, y0 + 7), f"SCORE {debrief.overall_score}/100  |  {rwy_tag}", fill=255, font=self.f_b_sm)
+
+        tds = debrief.touchdowns
+        if tds:
+            last_td = tds[-1]
+            td_txt = f"{len(tds)} {last_td.grade} ({last_td.vertical_speed_fpm:.0f}fpm) b:{env.skid_bounce_count}"
+        else:
+            td_txt = f"0 | bnc {env.skid_bounce_count}"
+
+        hvs = debrief.hover_segments
+        if hvs:
+            avg_h = int(round(sum(h.score for h in hvs) / len(hvs)))
+            avg_d = sum(h.mean_drift_radius_m for h in hvs) / len(hvs)
+            hv_txt = f"{len(hvs)} seg • {avg_h}/100 ({avg_d:.1f}m)"
+        else:
+            hv_txt = "None"
+
+        rows = [
+            ("NR", f"{env.nr_min_rpm:.0f}-{env.nr_max_rpm:.0f} RPM ({env.nr_in_green_pct:.0f}% grn)"),
+            ("MAP/TRQ", f"{env.max_map_inhg:.1f} inHg | {env.max_torque_ft_lb:.0f} lb-ft"),
+            ("VRS/WND", f"{env.vrs_risk_events} ({env.vrs_risk_seconds:.1f}s) | {env.max_wind_kt:.0f} kt"),
+            ("TD/BNC", td_txt),
+            ("HOVER", hv_txt),
+        ]
+        ry = y0 + 40
+        label_w = max(
+            102,
+            max((draw.textbbox((0, 0), f"{lbl}:", font=self.f_b_sm)[2] for lbl, _ in rows), default=88) + 18,
+        )
+        val_max = 26 if (x1 - x0) < 340 else 42
+        for lbl, val in rows:
+            if ry + 24 > y1 - 50:
+                break
+            draw.text((x0 + 10, ry), f"{lbl}:", fill=0, font=self.f_b_sm)
+            draw.text((x0 + label_w, ry + 1), val[:val_max], fill=0, font=self.f_xs)
+            draw.line([x0 + 8, ry + 22, x1 - 8, ry + 22], fill=170, width=1)
+            ry += 25
+
+        wy = ry + 6
+        if wy + 24 < y1 - 6:
+            draw.text((x0 + 10, wy), "WEAK SPOTS TO DRILL", fill=0, font=self.f_b_sm)
+            wy += 22
+            spots = debrief.detected_weak_spots[:4]
+            if not spots:
+                draw.text((x0 + 12, wy), "No weak spots — clean flight!", fill=85, font=self.f_sm)
+            else:
+                for spot in spots:
+                    if wy + 16 > y1 - 6:
+                        break
+                    wy = self._draw_wrapped(draw, f"- {spot}", x0 + 10, wy, (x1 - x0) - 20, y1 - 6, self.f_xs, 17)
+                    wy += 3
+
+        draw.rounded_rectangle([x0, y0, x1, y1], radius=8, outline=0, width=2)
+
+    def render_msfs_debrief(
+        self,
+        debrief: MsfsFlightDebrief | None,
+        index: int = 0,
+        total: int = 0,
+        orientation: Orientation = "landscape",
+        cursor: int | None = None,
+    ) -> Image.Image:
+        """Render the 4-gray MSFS 2024 flight debrief scorecard and EHLE ENU ground track."""
+        img, draw, w, h = self._canvas(orientation)
+        sk_active = cursor if cursor in (0, 1, 2, 3) else None
+
+        if debrief is None:
+            y = self._draw_header(draw, w, "MSFS 2024 FLIGHT DEBRIEF", "0 FLIGHTS")
+            cw, cy_max = self._draw_softkeys(
+                draw, w, h, orientation, ["Prev Flt", "Next Flt", "PTT Coach", "Home"], active_idx=sk_active
+            )
+            box = [16, y + 14, cw - 16, cy_max - 16]
+            draw.rectangle([18, y + 16, cw - 18, y + 58], fill=170)
+            draw.line([16, y + 58, cw - 16, y + 58], fill=0, width=2)
+            draw.text((30, y + 26), "NO MSFS FLIGHTS SYNCED YET", fill=0, font=self.f_b_md)
+            guide = (
+                "- Fly Guimbal Cabri G2 in MSFS 2024 with msfs-companion running.\n\n"
+                "- Open Cabri Bridge settings in msfs-companion and set Bridge URL + Device Token.\n\n"
+                "- Enable Auto-Sync or click Sync to Cabri Bridge on any flight debrief.\n\n"
+                "- Synced flights render here with EHLE RWY 05/23 ground track, NR/MAP/VRS envelope, and PTT voice coaching."
+            )
+            self._draw_wrapped(draw, guide, 28, y + 74, cw - 56, cy_max - 48, self.f_sm, 23)
+            draw.text((28, cy_max - 38), "Tip: Hold PTT after syncing for telemetry-aware debriefs.", fill=85, font=self.f_xs)
+            draw.rounded_rectangle(box, radius=8, outline=0, width=2)
+            return img
+
+        clamped_total = max(1, total)
+        clamped_idx = max(0, min(index, clamped_total - 1))
+        airport_tag = debrief.airport_icao or ("EHLE" if debrief.ehle.near_ehle else "SIM")
+        title = f"MSFS {airport_tag} • {debrief.overall_score}/100"
+        y = self._draw_header(draw, w, title, f"F {clamped_idx + 1}/{clamped_total}")
+        cw, cy_max = self._draw_softkeys(
+            draw, w, h, orientation, ["Prev Flt", "Next Flt", "PTT Coach", "Home"], active_idx=sk_active
+        )
+
+        ts_short = debrief.started_at_utc[:16].replace("T", " ")
+        meta_txt = f"{debrief.aircraft_title[:24]} | {debrief.duration_s:.0f}s ({debrief.airborne_s:.0f}s air) | {ts_short}Z"
+        draw.text((14, y + 2), meta_txt, fill=0, font=self.f_xs)
+
+        if orientation == "landscape":
+            map_box = (12, y + 24, 336, cy_max - 10)
+            stats_box = (346, y + 24, cw - 10, cy_max - 10)
+        else:
+            map_box = (14, y + 24, cw - 14, y + 276)
+            stats_box = (14, y + 286, cw - 14, cy_max - 8)
+
+        self._draw_msfs_track_map(draw, map_box, debrief)
+        self._draw_msfs_metrics(draw, stats_box, debrief)
+        return img

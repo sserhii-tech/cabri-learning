@@ -3,7 +3,7 @@ import math
 import re
 import struct
 import httpx
-from app.models import LessonData, ProgressLog, QuizData, QuizQuestion
+from app.models import LessonData, MsfsFlightDebrief, ProgressLog, QuizData, QuizQuestion
 
 
 def extract_quiz_json(text: str) -> QuizData:
@@ -99,6 +99,63 @@ def _mock_quiz(day: int, count: int) -> QuizData:
     return QuizData(topic=f"Day {day}: Cabri G2 & EHLE Drill ({count}Q)", questions=questions)
 
 
+def _format_flight_telemetry(flight: MsfsFlightDebrief) -> str:
+    """Format an MSFS 2024 Cabri G2 flight debrief for inclusion in Gemini prompts."""
+    env = flight.envelope
+    ehle = flight.ehle
+    loc = f"EHLE RWY {ehle.inferred_rwy}" if ehle.near_ehle else (flight.airport_icao or "Sim Area")
+    lines = [
+        f"- Session: {flight.session_id} ({flight.started_at_utc}) | Aircraft: {flight.aircraft_title} | Loc: {loc}",
+        f"- Score: {flight.overall_score}/100 | Duration: {flight.duration_s:.0f}s (Airborne: {flight.airborne_s:.0f}s)",
+        f"- Rotor NR: {env.nr_min_rpm:.1f}-{env.nr_max_rpm:.1f} RPM ({env.nr_in_green_pct:.0f}% green 515-540 RPM, low={env.nr_low_events}, high={env.nr_high_events})",
+        f"- Power/Env: Peak MAP {env.max_map_inhg:.1f} inHg, Torque {env.max_torque_ft_lb:.0f} ft-lb, VRS {env.vrs_risk_events} ({env.vrs_risk_seconds:.1f}s), Max Wind {env.max_wind_kt:.0f} kt, Bounces {env.skid_bounce_count}",
+    ]
+    if ehle.near_ehle and ehle.south_side_pct is not None:
+        lines.append(f"- EHLE South-Side Ops: {ehle.south_side_pct:.0f}% south of RWY {ehle.inferred_rwy} | Max AGL {ehle.max_agl_ft:.0f} ft")
+    if flight.hover_segments:
+        avg_hover = sum(h.score for h in flight.hover_segments) / len(flight.hover_segments)
+        avg_drift = sum(h.mean_drift_radius_m for h in flight.hover_segments) / len(flight.hover_segments)
+        lines.append(f"- Hover Segments ({len(flight.hover_segments)}): avg score {avg_hover:.0f}/100, mean drift {avg_drift:.1f} m")
+    if flight.touchdowns:
+        td_txt = "; ".join(
+            f"{td.grade} ({td.vertical_speed_fpm:.0f} fpm, GS {td.groundspeed_kt:.1f} kt, lat {td.lateral_speed_kt:.1f} kt)"
+            for td in flight.touchdowns[:4]
+        )
+        lines.append(f"- Touchdowns: {td_txt}")
+    if flight.detected_weak_spots:
+        lines.append(f"- Detected Weak Spots: {'; '.join(flight.detected_weak_spots)}")
+    if flight.coach_prompt_context:
+        lines.append(f"- Summary Context: {flight.coach_prompt_context}")
+    return "\n".join(lines)
+
+
+def _mock_flight_coach_reply(flight: MsfsFlightDebrief) -> str:
+    """Build a realistic e-ink coach debrief grounded in synced MSFS telemetry."""
+    env = flight.envelope
+    loc = f"EHLE RWY {flight.ehle.inferred_rwy}" if flight.ehle.near_ehle else (flight.airport_icao or "Sim")
+    bullets = [
+        f"- Flight {flight.session_id} ({flight.aircraft_title} @ {loc}) scored {flight.overall_score}/100 over {flight.airborne_s:.0f}s airborne.",
+        f"- NR {env.nr_min_rpm:.0f}-{env.nr_max_rpm:.0f} RPM ({env.nr_in_green_pct:.0f}% green), peak MAP {env.max_map_inhg:.1f} inHg, bounces {env.skid_bounce_count}, VRS events {env.vrs_risk_events}.",
+    ]
+    if flight.touchdowns:
+        td = flight.touchdowns[-1]
+        bullets.append(
+            f"- Last touchdown: {td.grade} ({td.vertical_speed_fpm:.0f} fpm, GS {td.groundspeed_kt:.1f} kt, lat {td.lateral_speed_kt:.1f} kt)."
+        )
+    elif flight.hover_segments:
+        hv = flight.hover_segments[0]
+        bullets.append(
+            f"- Hover ({hv.kind}): score {hv.score}/100, mean AGL {hv.mean_skid_agl_ft:.1f} ft, mean drift {hv.mean_drift_radius_m:.1f} m."
+        )
+    if flight.detected_weak_spots:
+        bullets.append(
+            f"- Priority drill: {flight.detected_weak_spots[0]}. Pre-set right-skid-low cyclic and match up-collective with smooth right pedal."
+        )
+    else:
+        bullets.append("- Clean envelope! Next sortie: hold 3 ft hover box <=1.5 m drift and smooth zero-drift set-downs.")
+    return "## MSFS Coach Debrief\n" + "\n".join(bullets)
+
+
 class GeminiCoachService:
     def __init__(
         self,
@@ -114,12 +171,20 @@ class GeminiCoachService:
         self.allow_mock = allow_mock
         self._client = client
 
-    def _build_system_prompt(self, instructions: str, progress: ProgressLog) -> str:
-        return (
+    def _build_system_prompt(
+        self,
+        instructions: str,
+        progress: ProgressLog,
+        latest_flight: MsfsFlightDebrief | None = None,
+    ) -> str:
+        prompt = (
             f"{instructions}\n\n"
             f"## Current Progress JSON\n```json\n{progress.model_dump_json(indent=2)}\n```\n"
             f"Keep formatting concise and clean for an 800x480 e-ink aviation kneeboard."
         )
+        if latest_flight is not None:
+            prompt += f"\n\n## Latest MSFS 2024 Flight Telemetry\n{_format_flight_telemetry(latest_flight)}"
+        return prompt
 
     async def _call_gemini(
         self,
@@ -158,7 +223,12 @@ class GeminiCoachService:
         parts = cls._extract_parts(data)
         return "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
 
-    async def generate_lesson(self, progress: ProgressLog, instructions: str) -> LessonData:
+    async def generate_lesson(
+        self,
+        progress: ProgressLog,
+        instructions: str,
+        latest_flight: MsfsFlightDebrief | None = None,
+    ) -> LessonData:
         if not self.api_key and self.allow_mock:
             md = (
                 f"# Day {progress.next_day}: Approaches & Crosswind Precision\n\n"
@@ -176,16 +246,25 @@ class GeminiCoachService:
             )
             return LessonData(day=progress.next_day, title=f"Day {progress.next_day} Prep", markdown=md, pages=paginate_markdown(md))
 
-        data = await self._call_gemini([{"text": "new day"}], self._build_system_prompt(instructions, progress))
+        data = await self._call_gemini(
+            [{"text": "new day"}],
+            self._build_system_prompt(instructions, progress, latest_flight=latest_flight),
+        )
         md = self._extract_text(data)
         first_line = md.splitlines()[0].lstrip("# ").strip() if md else f"Day {progress.next_day}"
         return LessonData(day=progress.next_day, title=first_line[:48], markdown=md, pages=paginate_markdown(md))
 
-    async def generate_quiz(self, progress: ProgressLog, instructions: str, count: int = 10) -> QuizData:
+    async def generate_quiz(
+        self,
+        progress: ProgressLog,
+        instructions: str,
+        count: int = 10,
+        latest_flight: MsfsFlightDebrief | None = None,
+    ) -> QuizData:
         if not self.api_key and self.allow_mock:
             return _mock_quiz(progress.next_day, count)
 
-        sys_prompt = self._build_system_prompt(instructions, progress)
+        sys_prompt = self._build_system_prompt(instructions, progress, latest_flight=latest_flight)
         prompt = f"quiz me: {count} questions"
         last_err: Exception | None = None
         for attempt in range(2):
@@ -207,15 +286,24 @@ class GeminiCoachService:
         mode: str,
         progress: ProgressLog,
         instructions: str,
+        latest_flight: MsfsFlightDebrief | None = None,
     ) -> tuple[str, list[str]]:
         if not self.api_key and self.allow_mock:
             if mode == "rt_drill":
+                rwy = (
+                    latest_flight.ehle.inferred_rwy
+                    if latest_flight and latest_flight.ehle.inferred_rwy in ("05", "23")
+                    else "23"
+                )
+                circ = "left-hand" if rwy == "05" else "right-hand"
                 reply = (
                     "## EHLE Tower Readback (135.180)\n"
-                    "'PH-G2, Lelystad Tower, roger, join right-hand downwind Runway 23, report final, QNH 1018.'\n\n"
+                    f"'PH-G2, Lelystad Tower, roger, join {circ} downwind Runway {rwy}, report final, QNH 1018.'\n\n"
                     "## Phraseology Tip\n"
                     "- Good callsign & position. Always include QNH readback and south-side circuit direction."
                 )
+            elif latest_flight is not None:
+                reply = _mock_flight_coach_reply(latest_flight)
             else:
                 reply = (
                     "## Coach Debrief\n"
@@ -234,7 +322,10 @@ class GeminiCoachService:
             {"text": mode_hint},
             {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav_bytes).decode("ascii")}},
         ]
-        data = await self._call_gemini(parts, self._build_system_prompt(instructions, progress))
+        data = await self._call_gemini(
+            parts,
+            self._build_system_prompt(instructions, progress, latest_flight=latest_flight),
+        )
         text = self._extract_text(data)
         return text, paginate_markdown(text)
 
