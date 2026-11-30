@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -57,12 +58,12 @@ _MISSION_SPECS: dict[str, _MissionSpec] = {
         title="Hover Box & Drift Control",
         short_title="Hover Box",
         syllabus_days="1-5",
-        summary_tpl="Hold a steady 3-5 ft IGE hover over EHLE South Pad with minimal box drift.",
+        summary_tpl="Hold a steady 2-5 ft IGE hover >=45 s over EHLE South Pad with <=2.0 m drift.",
         criteria_lines=(
             "GATES: South Apron PAD (<=250m)",
-            "TASK: IGE hover >=30s, drift <=3.0m",
-            "SPD/ALT: 3-6 ft AGL, hdg span <=15 deg",
-            "SAFETY: NR 510-550 RPM, 0 bounces",
+            "TASK: >=45 s hover, drift <=2.0 m",
+            "SPD/ALT: 2-5 ft AGL, hdg span <=20 deg",
+            "SAFETY: NR >=95% green, 0 VRS",
         ),
         waypoint_codes=("PAD",),
     ),
@@ -71,12 +72,12 @@ _MISSION_SPECS: dict[str, _MissionSpec] = {
         title="Precision Set-Downs",
         short_title="Set-Downs",
         syllabus_days="6-10",
-        summary_tpl="Execute 3 controlled vertical set-downs at EHLE South Pad with zero bounce.",
+        summary_tpl="Execute >=3 controlled vertical set-downs at EHLE South Pad (<=1 bounce).",
         criteria_lines=(
             "GATES: South Apron PAD (<=250m)",
-            "TASK: >=3 smooth set-downs on pad",
-            "SPD/ALT: VS <=120 fpm, lat <=2 kt",
-            "SAFETY: 0 bounces, NR in green",
+            "TASK: >=3 touchdowns on pad",
+            "SPD: |VS|<=150 fpm, GS<=3.5, lat<=1.5kt",
+            "SAFETY: <=1 bounce, NR >=95%, 0 VRS",
         ),
         waypoint_codes=("PAD",),
     ),
@@ -85,12 +86,12 @@ _MISSION_SPECS: dict[str, _MissionSpec] = {
         title="Normal Takeoff & Vy Climb",
         short_title="Vy Climb",
         syllabus_days="11-15",
-        summary_tpl="Hover-taxi, transition through ETL, and climb at Vy on RWY {rwy} ({circuit_dir}).",
+        summary_tpl="Take off, transition through ETL, and climb at VY (50 kt) on RWY {rwy} ({circuit_dir}).",
         criteria_lines=(
             "GATES: PAD -> DEP (+900m, +200m S)",
-            "TASK: Clean ETL accel, south side",
-            "SPD/ALT: Climb 45-60 kt @ 300 ft",
-            "SAFETY: MAP <=27.5 inHg, NR green",
+            "TASK: >=1 takeoff transition",
+            "SPD/ALT: Climb 40-60 kt (VY 50)",
+            "SAFETY: MAP<=26.0, NR>=95%(0 evt), 0 VRS",
         ),
         waypoint_codes=("PAD", "DEP"),
     ),
@@ -99,12 +100,12 @@ _MISSION_SPECS: dict[str, _MissionSpec] = {
         title="EHLE South Circuit (3x T&G)",
         short_title="3x T&G Ckt",
         syllabus_days="16-22",
-        summary_tpl="Fly 3 complete EHLE RWY {rwy} ({circuit_dir}) south-side circuits with touch-and-goes.",
+        summary_tpl="Fly EHLE RWY {rwy} ({circuit_dir}) south-side circuits with >=3 touch-and-goes.",
         criteria_lines=(
-            "GATES: DEP -> DW -> BASE -> FINAL (3x)",
-            "TASK: 3 circuit laps & 3 set-downs",
-            "SPD/ALT: DW 70 kt/500 ft, FIN 45 kt",
-            "SAFETY: South of RWY, NR in green",
+            "GATES: DEP -> DW -> BASE -> FINAL",
+            "TASK: >=3 T&Gs (|VS|<=180, lat<=2.0 kt)",
+            "SPD/ALT: DW 350-700 ft / 55-82 kt",
+            "SAFETY: >=90% South, NR >=95%, 0 VRS",
         ),
         waypoint_codes=("DEP", "DW", "BASE", "FINAL"),
     ),
@@ -113,12 +114,12 @@ _MISSION_SPECS: dict[str, _MissionSpec] = {
         title="Steep Approach & VRS Avoidance",
         short_title="Steep Appr",
         syllabus_days="23-27",
-        summary_tpl="Fly a steep approach to EHLE South Pad while staying clear of vortex ring state.",
+        summary_tpl="Fly >=2 steep approaches from >=250 ft AGL to EHLE South Pad (0 VRS).",
         criteria_lines=(
             "GATES: South Apron PAD (<=250m)",
-            "TASK: Steep approach & controlled hover",
-            "SPD/ALT: Low ROD below 25 kt IAS",
-            "SAFETY: 0 VRS events, smooth TD",
+            "TASK: >=2 approaches from >=250 ft AGL",
+            "SPD: |VS|<=160 fpm, GS<=4.0, lat<=1.8kt",
+            "SAFETY: <=1 bnc, NR >=95%, 0 VRS (crit)",
         ),
         waypoint_codes=("PAD",),
     ),
@@ -127,12 +128,12 @@ _MISSION_SPECS: dict[str, _MissionSpec] = {
         title="Crosswind Hover Pedal Turns",
         short_title="Hover Turns",
         syllabus_days="28-32",
-        summary_tpl="Maintain pad position during 360 deg yaw pedal turns in wind at EHLE South Pad.",
+        summary_tpl="Hold EHLE South Pad hover >=60 s with >=180 deg pedal turns and <=2.5 m drift.",
         criteria_lines=(
             "GATES: South Apron PAD (<=250m)",
-            "TASK: >=30s hover with pedal turns",
-            "SPD/ALT: Drift <=4.0m, alt +/-2 ft",
-            "SAFETY: Wind <=30 kt, NR in green",
+            "TASK: >=60 s hover, >=180 deg pedal turn",
+            "SPD/ALT: Drift <=2.5 m, 2-6 ft AGL",
+            "SAFETY: NR >=95% green, 0 VRS",
         ),
         waypoint_codes=("PAD",),
     ),
@@ -141,12 +142,12 @@ _MISSION_SPECS: dict[str, _MissionSpec] = {
         title="PPL(H) Mock Checkride Sortie",
         short_title="Checkride",
         syllabus_days="33-37",
-        summary_tpl="Complete EHLE RWY {rwy} ({circuit_dir}) checkride: hover, south circuit, and set-down.",
+        summary_tpl="Complete EHLE RWY {rwy} ({circuit_dir}) checkride: >=30s hover, 4/4 circuit, >=2 TDs.",
         criteria_lines=(
             "GATES: PAD -> DEP -> DW -> BASE -> FINAL",
-            "TASK: Hover + circuit + set-down",
-            "SPD/ALT: DW 70kt/500ft, VS <=150 fpm",
-            "SAFETY: 0 VRS, 0 bounces, NR green",
+            "TASK: >=30s hover(<=2.0m) + 4/4 circuit",
+            "TD: >=2 (|VS|<=150, lat<=1.5kt, <=1 bnc)",
+            "SAFE: >=95%S, NR>=97%(0), MAP<=26, 0 VRS",
         ),
         waypoint_codes=("PAD", "DEP", "DW", "BASE", "FINAL"),
     ),
@@ -157,9 +158,17 @@ _WEAK_SPOT_KEYWORD_TABLE: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("precision_setdowns", ("set-down", "setdown", "touchdown", "landing", "bounce")),
     ("ehle_circuit_3tng", ("circuit", "downwind", "south", "pattern", "touch-and-go", "touch & go")),
     ("crosswind_hover_turns", ("pedal", "crosswind", "heading", "yaw", "turn")),
-    ("takeoff_vy_climb", ("nr", "rotor", "map", "power", "takeoff", "climb")),
+    ("takeoff_vy_climb", ("nr", "rotor", "map", "manifold", "power", "takeoff", "climb")),
     ("hover_box", ("hover", "box", "drift")),
     ("ppl_checkride_sortie", ("checkride", "exam", "solo")),
+)
+
+_WEAK_SPOT_PATTERNS: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = tuple(
+    (
+        mission_id,
+        tuple(re.compile(rf"\b{re.escape(kw)}(?:s|es|ing)?\b") for kw in keywords),
+    )
+    for mission_id, keywords in _WEAK_SPOT_KEYWORD_TABLE
 )
 
 
@@ -223,8 +232,8 @@ def recommend_mission_id(progress: ProgressLog) -> str:
     """Recommend the highest-priority mission based on recent weak spots or syllabus day."""
     for spot in reversed(progress.weak_spots_to_drill):
         lowered = spot.lower()
-        for mission_id, keywords in _WEAK_SPOT_KEYWORD_TABLE:
-            if any(kw in lowered for kw in keywords):
+        for mission_id, patterns in _WEAK_SPOT_PATTERNS:
+            if any(pat.search(lowered) for pat in patterns):
                 return mission_id
 
     day = progress.next_day

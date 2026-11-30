@@ -199,18 +199,29 @@ def test_recommend_mission_prioritizes_weak_spots_then_syllabus_day() -> None:
     )
     assert recommend_mission_id(p_recent) == "steep_approach"
 
-    # Keyword mapping across all 7 categories
+    # Keyword mapping across all 7 categories (including grader weak spots & plurals)
     cases = [
         ("VRS descent warning", "steep_approach"),
+        ("Steep approaches below 25 kt", "steep_approach"),
         ("Hard touchdown with skid bounce", "precision_setdowns"),
+        ("Complete 3 touchdowns without bounces", "precision_setdowns"),
+        ("Controlled set-downs on pad", "precision_setdowns"),
         ("Wide downwind in EHLE south pattern", "ehle_circuit_3tng"),
+        ("Practice circuits at EHLE", "ehle_circuit_3tng"),
         ("Pedal heading yaw in crosswind", "crosswind_hover_turns"),
+        ("Hover pedal turns in wind", "crosswind_hover_turns"),
         ("NR low during takeoff climb", "takeoff_vy_climb"),
+        ("Cabri G2 manifold pressure limit discipline (<=26 inHg)", "takeoff_vy_climb"),
         ("Excessive hover drift", "hover_box"),
+        ("Spot hovering over pad", "hover_box"),
         ("Mock checkride prep", "ppl_checkride_sortie"),
     ]
     for weak_spot, expected_id in cases:
         assert recommend_mission_id(ProgressLog(next_day=1, weak_spots_to_drill=[weak_spot])) == expected_id
+
+    # Word-boundary protection: substrings inside unrelated words must NOT match
+    assert recommend_mission_id(ProgressLog(next_day=1, weak_spots_to_drill=["Review example return procedure"])) == "hover_box"
+    assert recommend_mission_id(ProgressLog(next_day=16, weak_spots_to_drill=["Review example return procedure"])) == "ehle_circuit_3tng"
 
     # Fallback by syllabus next_day when no weak spots match
     day_cases = [
@@ -232,6 +243,23 @@ def test_recommend_mission_prioritizes_weak_spots_then_syllabus_day() -> None:
     for day, expected_id in day_cases:
         assert recommend_mission_id(ProgressLog(next_day=day, weak_spots_to_drill=["Unmatched note"])) == expected_id
         assert recommend_mission_id(ProgressLog(next_day=day, weak_spots_to_drill=[])) == expected_id
+
+
+def test_mission_criteria_lines_match_grader_thresholds() -> None:
+    expected_tokens = {
+        "hover_box": ("45", "2-5", "2.0", "20", "95%", "0 VRS"),
+        "precision_setdowns": ("3", "150", "3.5", "1.5", "1 bounce", "95%", "0 VRS"),
+        "takeoff_vy_climb": ("1 takeoff", "40-60", "26.0", "95%", "0 VRS"),
+        "ehle_circuit_3tng": ("3 T&Gs", "180", "2.0", "350-700", "55-82", "90%", "95%", "0 VRS"),
+        "steep_approach": ("250", "160", "4.0", "1.8", "1 bnc", "95%", "0 VRS"),
+        "crosswind_hover_turns": ("60", "180", "2.5", "2-6", "95%", "0 VRS"),
+        "ppl_checkride_sortie": ("30s", "2.0m", "4/4", "2", "150", "1.5", "95%", "97%", "26", "0 VRS"),
+    }
+    for mission_id, tokens in expected_tokens.items():
+        brief = build_mission_brief(mission_id, rwy="23")
+        joined = " | ".join(brief.criteria_lines)
+        for token in tokens:
+            assert token in joined, f"{mission_id} criteria_lines missing {token!r}: {brief.criteria_lines}"
 
 
 def _make_debrief(**overrides):
