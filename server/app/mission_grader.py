@@ -197,6 +197,20 @@ def _envelope_checks(
             )
         )
 
+    if env.wind_limit_exceeded:
+        checks.append(
+            MissionCheckResult(
+                id="env_wind",
+                category="envelope",
+                label="Cabri wind/gust limit",
+                status="fail",
+                critical=True,
+                measured=f"{env.max_wind_kt:.0f} kt (limit exceeded)",
+                target="Within POH wind limit",
+                weak_spot="Cabri G2 wind limit discipline (avoid >=25 kt hover wind)",
+            )
+        )
+
     return checks
 
 
@@ -209,8 +223,12 @@ def _touchdown_smooth_check(
     max_bounces: int,
 ) -> MissionCheckResult:
     tds = debrief.touchdowns
-    target_str = f"|VS|<={max_vsi_fpm:.0f} fpm, GS<={max_gs_kt:.1f}, lat<={max_lat_kt:.1f} kt"
-    weak_spot = f"Zero-drift smooth set-down (|VSI| <= {max_vsi_fpm:.0f} fpm, lat <= {max_lat_kt:.1f} kt)"
+    high_wind = debrief.envelope.max_wind_kt >= 14.0
+    eff_gs = max_gs_kt + (1.0 if high_wind else 0.0)
+    eff_lat = max_lat_kt + (0.5 if high_wind else 0.0)
+    adj_note = " (wind-adj)" if high_wind else ""
+    target_str = f"|VS|<={max_vsi_fpm:.0f} fpm, GS<={eff_gs:.1f}, lat<={eff_lat:.1f} kt{adj_note}"
+    weak_spot = f"Zero-drift smooth set-down (|VSI| <= {max_vsi_fpm:.0f} fpm, lat <= {eff_lat:.1f} kt)"
 
     if not tds:
         return MissionCheckResult(
@@ -231,16 +249,16 @@ def _touchdown_smooth_check(
 
     if (
         worst_vsi <= max_vsi_fpm
-        and worst_gs <= max_gs_kt
-        and worst_lat <= max_lat_kt
+        and worst_gs <= eff_gs
+        and worst_lat <= eff_lat
         and bounces <= max_bounces
     ):
         status = "pass"
         ws = None
     elif (
         worst_vsi <= max_vsi_fpm + 50.0
-        and worst_gs <= max_gs_kt + 1.5
-        and worst_lat <= max_lat_kt + 0.5
+        and worst_gs <= eff_gs + 1.5
+        and worst_lat <= eff_lat + 0.5
         and bounces <= max_bounces + 1
     ):
         status = "warn"
@@ -450,9 +468,11 @@ def _grade_hover_box(debrief: MsfsFlightDebrief, mission: MissionBrief) -> tuple
         )
 
         drift = _weighted_hover_mean(segs, "mean_drift_radius_m")
-        if drift <= 2.0:
+        high_wind = debrief.envelope.max_wind_kt >= 14.0
+        eff_drift = 2.5 if high_wind else 2.0
+        if drift <= eff_drift:
             drift_status, drift_ws = "pass", None
-        elif drift <= 2.8:
+        elif drift <= eff_drift + 0.8:
             drift_status, drift_ws = "warn", None
         else:
             drift_status, drift_ws = "fail", "Hover box drift discipline (<=2.0 m radius)"
@@ -464,7 +484,7 @@ def _grade_hover_box(debrief: MsfsFlightDebrief, mission: MissionBrief) -> tuple
                 status=drift_status,
                 critical=False,
                 measured=f"{drift:.2f} m",
-                target="<=2.0 m",
+                target=f"<={eff_drift:.1f} m" + (" (wind-adj)" if high_wind else ""),
                 weak_spot=drift_ws,
             )
         )
@@ -729,9 +749,11 @@ def _grade_crosswind_hover_turns(
 
         drift = _weighted_hover_mean(segs, "mean_drift_radius_m")
         agl = _weighted_hover_mean(segs, "mean_skid_agl_ft")
-        if drift <= 2.5 and 2.0 <= agl <= 6.0:
+        high_wind = debrief.envelope.max_wind_kt >= 14.0
+        eff_drift = 3.0 if high_wind else 2.5
+        if drift <= eff_drift and 2.0 <= agl <= 6.0:
             da_status, da_ws = "pass", None
-        elif drift <= 3.3 and 1.5 <= agl <= 7.0:
+        elif drift <= eff_drift + 0.8 and 1.5 <= agl <= 7.0:
             da_status, da_ws = "warn", None
         else:
             da_status, da_ws = "fail", "Crosswind pedal-turn hover drift (<=2.5 m) & 2-6 ft AGL"
@@ -743,7 +765,7 @@ def _grade_crosswind_hover_turns(
                 status=da_status,
                 critical=False,
                 measured=f"{drift:.2f} m, {agl:.1f} ft",
-                target="<=2.5 m, 2-6 ft AGL",
+                target=f"<={eff_drift:.1f} m, 2-6 ft AGL" + (" (wind-adj)" if high_wind else ""),
                 weak_spot=da_ws,
             )
         )
@@ -811,12 +833,130 @@ def _grade_ppl_checkride_sortie(
     return (checks, all_gates_hit, completed_laps)
 
 
+def _grade_gusty_wind_hover(
+    debrief: MsfsFlightDebrief, mission: MissionBrief
+) -> tuple[list[MissionCheckResult], list[str], int]:
+    gates_hit, completed_laps = _evaluate_ordered_gates(debrief.track_enu_m, mission.waypoints)
+    segs = debrief.hover_segments
+    total_hover = sum(max(0.0, s.duration_s) for s in segs)
+
+    checks: list[MissionCheckResult] = [
+        MissionCheckResult(
+            id="hover_dur",
+            category="hover",
+            label="Gusty hover duration",
+            status="pass" if total_hover >= 60.0 else "fail",
+            critical=(total_hover == 0.0),
+            measured=f"{total_hover:.0f} s",
+            target=">=60 s",
+            weak_spot=None if total_hover >= 60.0 else "Sustained gusty wind hover control (>=60 s)",
+        )
+    ]
+
+    if not segs:
+        checks.extend(
+            [
+                MissionCheckResult(
+                    id="hover_drift_agl",
+                    category="hover",
+                    label="Gusty hover drift & AGL",
+                    status="fail",
+                    critical=False,
+                    measured="No hover",
+                    target="<=3.0 m, 2-6 ft AGL",
+                    weak_spot="Gusty hover drift control (<=3.0 m) & 2-6 ft AGL",
+                ),
+                MissionCheckResult(
+                    id="hover_hdg",
+                    category="hover",
+                    label="Gusty heading stability",
+                    status="fail",
+                    critical=False,
+                    measured="No hover",
+                    target="<=25 deg",
+                    weak_spot="Gusty hover pedal heading hold (<=25 deg)",
+                ),
+            ]
+        )
+    else:
+        drift = _weighted_hover_mean(segs, "mean_drift_radius_m")
+        agl = _weighted_hover_mean(segs, "mean_skid_agl_ft")
+        high_wind = debrief.envelope.max_wind_kt >= 14.0
+        eff_drift = 3.5 if high_wind else 3.0
+        if drift <= eff_drift and 2.0 <= agl <= 6.0:
+            da_status, da_ws = "pass", None
+        elif drift <= eff_drift + 0.8 and 1.5 <= agl <= 7.0:
+            da_status, da_ws = "warn", None
+        else:
+            da_status, da_ws = "fail", "Gusty hover drift control (<=3.0 m) & 2-6 ft AGL"
+        checks.append(
+            MissionCheckResult(
+                id="hover_drift_agl",
+                category="hover",
+                label="Gusty hover drift & AGL",
+                status=da_status,
+                critical=False,
+                measured=f"{drift:.2f} m, {agl:.1f} ft",
+                target=f"<={eff_drift:.1f} m, 2-6 ft AGL" + (" (wind-adj)" if high_wind else ""),
+                weak_spot=da_ws,
+            )
+        )
+
+        max_hdg = max(s.heading_span_deg for s in segs)
+        if max_hdg <= 25.0:
+            hdg_status, hdg_ws = "pass", None
+        elif max_hdg <= 35.0:
+            hdg_status, hdg_ws = "warn", None
+        else:
+            hdg_status, hdg_ws = "fail", "Gusty hover pedal heading hold (<=25 deg)"
+        checks.append(
+            MissionCheckResult(
+                id="hover_hdg",
+                category="hover",
+                label="Gusty heading stability",
+                status=hdg_status,
+                critical=False,
+                measured=f"{max_hdg:.0f} deg",
+                target="<=25 deg",
+                weak_spot=hdg_ws,
+            )
+        )
+
+    checks.extend(_envelope_checks(debrief, nr_min_pct=95.0, require_zero_nr_events=False, max_map_inhg=None))
+    return (checks, gates_hit, completed_laps)
+
+
+def _grade_crosswind_landings(
+    debrief: MsfsFlightDebrief, mission: MissionBrief
+) -> tuple[list[MissionCheckResult], list[str], int]:
+    gates_hit, completed_laps = _evaluate_ordered_gates(debrief.track_enu_m, mission.waypoints)
+    checks = _touchdown_checks(
+        debrief,
+        min_count=3,
+        max_vsi_fpm=180.0,
+        max_gs_kt=4.5,
+        max_lat_kt=2.0,
+        max_bounces=1,
+        use_tng_count=False,
+    )
+    if checks and checks[0].status == "fail":
+        checks[0] = checks[0].model_copy(update={"weak_spot": "Complete 3 controlled crosswind landings"})
+    if len(checks) >= 2 and checks[1].status == "fail":
+        checks[1] = checks[1].model_copy(
+            update={"weak_spot": "Crosswind landing drift control (cyclic into wind, zero side-drift)"}
+        )
+    checks.extend(_envelope_checks(debrief, nr_min_pct=95.0, require_zero_nr_events=False, max_map_inhg=None))
+    return (checks, gates_hit, completed_laps)
+
+
 _MISSION_GRADERS = {
     "hover_box": _grade_hover_box,
     "precision_setdowns": _grade_precision_setdowns,
     "takeoff_vy_climb": _grade_takeoff_vy_climb,
     "ehle_circuit_3tng": _grade_ehle_circuit_3tng,
     "steep_approach": _grade_steep_approach,
+    "gusty_wind_hover": _grade_gusty_wind_hover,
+    "crosswind_landings": _grade_crosswind_landings,
     "crosswind_hover_turns": _grade_crosswind_hover_turns,
     "ppl_checkride_sortie": _grade_ppl_checkride_sortie,
 }

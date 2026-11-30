@@ -261,6 +261,20 @@ class MissionWaypoint(BaseModel):
     target_ias_kt: float | None = None
 
 
+class SimWeatherPrescription(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    mode: Literal["live", "custom"]
+    label: str
+    wind_dir_deg: int | None = None
+    wind_speed_kt: int = 0
+    wind_gust_kt: int | None = None
+    temp_c: int = 15
+    qnh_hpa: int = 1013
+    reason: str = ""
+    advisories: list[str] = Field(default_factory=list)
+
+
 class MissionBrief(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -273,6 +287,7 @@ class MissionBrief(BaseModel):
     summary: str
     criteria_lines: list[str]
     waypoints: list[MissionWaypoint]
+    sim_weather: SimWeatherPrescription | None = None
 
 
 class MissionCheckResult(BaseModel):

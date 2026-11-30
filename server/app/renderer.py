@@ -956,11 +956,37 @@ class EinkRenderer:
             ty += 17
 
         ty += 4
-        draw.line([cx0 + 8, ty, cx1 - 8, ty], fill=170, width=1)
-        ty += 7
-
         strip_h = 28
         strip_y0 = cy1 - strip_h
+        sw = mission.sim_weather
+        if sw is not None and ty + 40 < strip_y0:
+            gust_txt = f"G{sw.wind_gust_kt}" if sw.wind_gust_kt is not None else ""
+            w_txt = f"{_format_wind_dir(sw.wind_dir_deg)}/{sw.wind_speed_kt}{gust_txt}kt"
+            prefix = "LIVE WX:" if sw.mode == "live" else "SET MSFS:"
+            wx_line = f"{prefix} {w_txt} {sw.temp_c}C Q{sw.qnh_hpa}"
+            box_h = 43 if sw.advisories else 26
+            if ty + box_h + 18 < strip_y0:
+                draw.rounded_rectangle(
+                    [cx0 + 8, ty, cx1 - 8, ty + box_h],
+                    radius=4,
+                    fill=(170 if sw.mode == "live" else 255),
+                    outline=0,
+                    width=(1 if sw.mode == "live" else 2),
+                )
+                draw.text(
+                    (cx0 + 13, ty + 4),
+                    self._truncate_to_width(draw, wx_line, self.f_b_sm, inner_w - 8),
+                    fill=0,
+                    font=self.f_b_sm,
+                )
+                if sw.advisories:
+                    adv_txt = self._truncate_to_width(draw, sw.advisories[0], self.f_xs, inner_w - 8)
+                    draw.text((cx0 + 13, ty + 23), adv_txt, fill=0, font=self.f_xs)
+                ty += box_h + 7
+        else:
+            draw.line([cx0 + 8, ty, cx1 - 8, ty], fill=170, width=1)
+            ty += 7
+
         if ty + 20 < strip_y0:
             draw.text((cx0 + 10, ty), "PASS CRITERIA", fill=0, font=self.f_b_sm)
             ty += 22

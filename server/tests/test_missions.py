@@ -58,13 +58,15 @@ def test_rwy_frame_transform_roundtrip_and_south_apron() -> None:
 
 
 def test_mission_catalog_instantiates_all_seven_for_both_runways() -> None:
-    assert len(MISSION_IDS) == 7
+    assert len(MISSION_IDS) == 9
     assert MISSION_IDS == (
         "hover_box",
         "precision_setdowns",
         "takeoff_vy_climb",
         "ehle_circuit_3tng",
         "steep_approach",
+        "gusty_wind_hover",
+        "crosswind_landings",
         "crosswind_hover_turns",
         "ppl_checkride_sortie",
     )
@@ -228,16 +230,20 @@ def test_recommend_mission_prioritizes_weak_spots_then_syllabus_day() -> None:
         (1, "hover_box"),
         (5, "hover_box"),
         (6, "precision_setdowns"),
-        (10, "precision_setdowns"),
-        (11, "takeoff_vy_climb"),
-        (15, "takeoff_vy_climb"),
-        (16, "ehle_circuit_3tng"),
-        (22, "ehle_circuit_3tng"),
-        (23, "steep_approach"),
-        (27, "steep_approach"),
-        (28, "crosswind_hover_turns"),
-        (32, "crosswind_hover_turns"),
-        (33, "ppl_checkride_sortie"),
+        (9, "precision_setdowns"),
+        (10, "takeoff_vy_climb"),
+        (14, "takeoff_vy_climb"),
+        (15, "ehle_circuit_3tng"),
+        (20, "ehle_circuit_3tng"),
+        (21, "steep_approach"),
+        (24, "steep_approach"),
+        (25, "gusty_wind_hover"),
+        (27, "gusty_wind_hover"),
+        (28, "crosswind_landings"),
+        (30, "crosswind_landings"),
+        (31, "crosswind_hover_turns"),
+        (33, "crosswind_hover_turns"),
+        (34, "ppl_checkride_sortie"),
         (37, "ppl_checkride_sortie"),
     ]
     for day, expected_id in day_cases:
@@ -252,6 +258,8 @@ def test_mission_criteria_lines_match_grader_thresholds() -> None:
         "takeoff_vy_climb": ("1 takeoff", "40-60", "26.0", "95%", "0 VRS"),
         "ehle_circuit_3tng": ("3 T&Gs", "180", "2.0", "350-700", "55-82", "90%", "95%", "0 VRS"),
         "steep_approach": ("250", "160", "4.0", "1.8", "1 bnc", "95%", "0 VRS"),
+        "gusty_wind_hover": ("60", "3.0", "2-6", "25", "95%", "0 VRS"),
+        "crosswind_landings": ("3", "180", "4.5", "2.0", "1 bnc", "95%", "0 VRS"),
         "crosswind_hover_turns": ("60", "180", "2.5", "2-6", "95%", "0 VRS"),
         "ppl_checkride_sortie": ("30s", "2.0m", "4/4", "2", "150", "1.5", "95%", "97%", "26", "0 VRS"),
     }
@@ -1068,7 +1076,7 @@ def test_api_missions_endpoints_auth_isolation_and_armed_auto_grading(tmp_path) 
     assert cat0_body["circuit_dir"] == ("LH" if cat0_body["active_rwy"] == "05" else "RH")
     assert cat0_body["armed_mission_id"] is None
     assert cat0_body["rwy_override"] == "auto"
-    assert len(cat0_body["missions"]) == 7
+    assert len(cat0_body["missions"]) == 9
     rec_id = cat0_body["recommended_mission_id"]
     assert rec_id in MISSION_IDS
     assert sum(1 for m in cat0_body["missions"] if m["is_recommended"]) == 1
@@ -1335,14 +1343,14 @@ def test_mission_brief_and_graded_msfs_debrief_4gray_screens_and_emulator(tmp_pa
     assert r_land.status_code == 200
     assert r_land.headers["X-Pixel-Format"] == "4gray"
     assert r_land.headers["X-Orientation"] == "landscape"
-    assert r_land.headers["X-Total-Pages"] == "7"
+    assert r_land.headers["X-Total-Pages"] == "9"
     assert len(r_land.content) == 96000
 
     r_port = client.get("/api/v1/screen/mission?orientation=portrait&page=0", headers=headers)
     assert r_port.status_code == 200
     assert r_port.headers["X-Pixel-Format"] == "4gray"
     assert r_port.headers["X-Orientation"] == "portrait"
-    assert r_port.headers["X-Total-Pages"] == "7"
+    assert r_port.headers["X-Total-Pages"] == "9"
     assert len(r_port.content) == 96000
 
     r_png = client.get("/debug/preview/mission?orientation=landscape&page=3", headers=headers)
@@ -1407,3 +1415,139 @@ def test_home_rotary_pills_highlight_missions_debrief_and_settings(tmp_path: Pat
     assert 'state.screen === "home" && state.cursor === 4' in emu.text
     assert 'state.screen === "home" && state.cursor === 5' in emu.text
     assert 'state.screen === "home" && state.cursor === 6' in emu.text
+def test_sim_weather_prescriptions_live_vs_custom_and_advisories() -> None:
+    from app.ehle_weather import parse_ehle_metar
+    from app.missions import compute_sim_weather
+
+    # Calm moist EHLE day (carb-ice risk): hover_box uses LIVE WX, crosswind_landings prescribes custom 90-deg XW
+    wx_calm = parse_ehle_metar("EHLE 301225Z 23005KT 9999 FEW030 06/04 Q1022")
+    hb_wx = compute_sim_weather("hover_box", rwy="23", wx=wx_calm)
+    assert hb_wx.mode == "live"
+    assert hb_wx.wind_speed_kt == 5 and hb_wx.qnh_hpa == 1022
+    assert any("CARB ICE" in a for a in hb_wx.advisories)
+
+    xw23 = compute_sim_weather("crosswind_landings", rwy="23", wx=wx_calm)
+    assert xw23.mode == "custom"
+    assert xw23.wind_dir_deg == 320  # 232 + 90 -> 320 deg R crosswind
+    assert xw23.wind_speed_kt == 12 and xw23.wind_gust_kt == 17
+    assert any("XW" in a for a in xw23.advisories)
+
+    xw05 = compute_sim_weather("crosswind_landings", rwy="05", wx=wx_calm)
+    assert xw05.mode == "custom"
+    assert xw05.wind_dir_deg == 140  # 052 + 90 -> 140 deg R crosswind
+
+    # Gusty EHLE day: gusty_wind_hover uses LIVE WX, hover_box switches to calm custom MSFS preset
+    wx_gusty = parse_ehle_metar("EHLE 301225Z 24014G21KT 9999 SCT030 14/06 Q1010")
+    gh_wx = compute_sim_weather("gusty_wind_hover", rwy="23", wx=wx_gusty)
+    assert gh_wx.mode == "live"
+    assert gh_wx.wind_gust_kt == 21
+    hb_gusty = compute_sim_weather("hover_box", rwy="23", wx=wx_gusty)
+    assert hb_gusty.mode == "custom"
+    assert hb_gusty.wind_speed_kt == 5
+
+    # Warm takeoff_vy_climb prescribes warm custom weather on cool day so MAP margin is actually trained
+    vy_cool = compute_sim_weather("takeoff_vy_climb", rwy="23", wx=wx_calm)
+    assert vy_cool.mode == "custom"
+    assert vy_cool.temp_c == 26 and vy_cool.qnh_hpa == 1004
+
+
+def test_weather_aware_mission_recommendation() -> None:
+    from app.ehle_weather import parse_ehle_metar
+
+    wx_gusty = parse_ehle_metar("EHLE 301225Z 23015G21KT 9999 FEW030 12/05 Q1011")
+    wx_xwind = parse_ehle_metar("EHLE 301225Z 31012KT 9999 FEW030 12/05 Q1013")
+
+    # Early student (< Day 10) stays on syllabus basics even in gusty weather
+    assert recommend_mission_id(ProgressLog(next_day=3), wx=wx_gusty) == "hover_box"
+    # Day >= 10 gets weather-matched drill
+    assert recommend_mission_id(ProgressLog(next_day=16), wx=wx_gusty) == "gusty_wind_hover"
+    assert recommend_mission_id(ProgressLog(next_day=16), wx=wx_xwind) == "crosswind_landings"
+    # Weak spots still override weather
+    assert (
+        recommend_mission_id(ProgressLog(next_day=16, weak_spots_to_drill=["VRS risk"]), wx=wx_gusty)
+        == "steep_approach"
+    )
+    assert (
+        recommend_mission_id(ProgressLog(next_day=2, weak_spots_to_drill=["Gusty turbulence hover"]))
+        == "gusty_wind_hover"
+    )
+
+
+def test_grade_gusty_hover_crosswind_landings_wind_limit_and_wind_adjustment() -> None:
+    from app.mission_grader import evaluate_mission
+    from app.models import MsfsHoverSegment, MsfsTouchdownEvent
+
+    # 1. Gusty hover passes cleanly in 18 kt wind (with wind-adjusted drift allowance up to 3.5 m)
+    gh_brief = build_mission_brief("gusty_wind_hover", rwy="23")
+    gh_pass = _make_debrief(
+        hover_segments=[
+            MsfsHoverSegment(duration_s=65.0, mean_skid_agl_ft=3.5, mean_drift_radius_m=3.3, heading_span_deg=20.0)
+        ],
+        envelope={"nr_in_green_pct": 98.0, "vrs_risk_events": 0, "max_wind_kt": 18.0, "wind_limit_exceeded": False},
+    )
+    ev_gh = evaluate_mission(gh_pass, gh_brief)
+    assert ev_gh.verdict == "PASS"
+    assert any("wind-adj" in c.target for c in ev_gh.checks if c.id == "hover_drift_agl")
+
+    # Wind limit exceeded -> critical fail -> NEEDS WORK
+    gh_exceed = _make_debrief(
+        hover_segments=[
+            MsfsHoverSegment(duration_s=65.0, mean_skid_agl_ft=3.5, mean_drift_radius_m=1.5, heading_span_deg=10.0)
+        ],
+        envelope={"nr_in_green_pct": 99.0, "vrs_risk_events": 0, "max_wind_kt": 28.0, "wind_limit_exceeded": True},
+    )
+    ev_lim = evaluate_mission(gh_exceed, gh_brief)
+    assert ev_lim.verdict == "NEEDS WORK"
+    assert any(c.id == "env_wind" and c.critical and c.status == "fail" for c in ev_lim.checks)
+
+    # 2. Crosswind landings pass with 3 controlled touchdowns, fail with excessive side-drift
+    xw_brief = build_mission_brief("crosswind_landings", rwy="23")
+    xw_pass = _make_debrief(
+        touchdowns=[
+            MsfsTouchdownEvent(t_rel_s=30.0, vertical_speed_fpm=-110.0, groundspeed_kt=3.5, lateral_speed_kt=1.6, grade="smooth"),
+            MsfsTouchdownEvent(t_rel_s=90.0, vertical_speed_fpm=-130.0, groundspeed_kt=4.0, lateral_speed_kt=1.8, grade="smooth"),
+            MsfsTouchdownEvent(t_rel_s=150.0, vertical_speed_fpm=-120.0, groundspeed_kt=3.8, lateral_speed_kt=1.5, grade="smooth"),
+        ],
+        envelope={"nr_in_green_pct": 97.0, "vrs_risk_events": 0, "max_wind_kt": 15.0, "skid_bounce_count": 0},
+    )
+    assert evaluate_mission(xw_pass, xw_brief).verdict == "PASS"
+
+    xw_fail = _make_debrief(
+        touchdowns=[
+            MsfsTouchdownEvent(t_rel_s=30.0, vertical_speed_fpm=-290.0, groundspeed_kt=8.5, lateral_speed_kt=4.5, grade="hard"),
+        ],
+        envelope={"nr_in_green_pct": 97.0, "vrs_risk_events": 0, "max_wind_kt": 12.0, "skid_bounce_count": 3},
+    )
+    ev_xwf = evaluate_mission(xw_fail, xw_brief)
+    assert ev_xwf.verdict == "NEEDS WORK"
+    assert any("crosswind" in ws.lower() for ws in ev_xwf.failed_weak_spots)
+
+
+async def test_gemini_injects_live_ehle_metar_and_real_qnh() -> None:
+    import json
+    import httpx
+    from app.ehle_weather import parse_ehle_metar
+    from app.gemini_service import GeminiCoachService
+
+    wx = parse_ehle_metar("EHLE 301225Z 24014G21KT 9999 SCT030 06/04 Q1024")
+    mock_svc = GeminiCoachService(api_key="", model="gemini-test", tts_model="tts-test", allow_mock=True)
+    rt_reply, _ = await mock_svc.answer_voice_ptt(b"RIFF....", "rt_drill", ProgressLog(next_day=5), "inst", weather=wx)
+    assert "QNH 1024" in rt_reply
+
+    captured: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "## CFI Reply\nCopy."}]}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        live_svc = GeminiCoachService(
+            api_key="test-key", model="gemini-test", tts_model="tts-test", allow_mock=False, client=http_client
+        )
+        await live_svc.answer_voice_ptt(b"", "debrief", ProgressLog(next_day=15), "Base", weather=wx)
+
+    sys_text = captured[0]["systemInstruction"]["parts"][0]["text"]
+    assert "## Live EHLE METAR" in sys_text
+    assert "240/14G21 kt" in sys_text
+    assert "QNH: 1024 hPa" in sys_text
+    assert "CARB ICE RISK" in sys_text

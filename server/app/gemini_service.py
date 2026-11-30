@@ -3,7 +3,7 @@ import math
 import re
 import struct
 import httpx
-from app.models import LessonData, MissionEvaluation, MsfsFlightDebrief, ProgressLog, QuizData, QuizQuestion
+from app.models import EhleWeather, LessonData, MissionEvaluation, MsfsFlightDebrief, ProgressLog, QuizData, QuizQuestion
 
 
 def extract_quiz_json(text: str) -> QuizData:
@@ -129,6 +129,26 @@ def _format_flight_telemetry(flight: MsfsFlightDebrief) -> str:
     return "\n".join(lines)
 
 
+def _format_ehle_weather(wx: EhleWeather) -> str:
+    """Format live EHLE METAR summary for Gemini CFI & RT prompts."""
+    wdir = f"{wx.wind_dir_deg:03d}" if wx.wind_dir_deg is not None else "VRB"
+    gust = f"G{wx.wind_gust_kt}" if wx.wind_gust_kt is not None else ""
+    flags: list[str] = []
+    if wx.hover_wind_warning:
+        flags.append("HOVER WIND >=25KT CAUTION")
+    if 0 <= wx.temp_c <= 22 and (wx.temp_c - wx.dewpoint_c) <= 4:
+        flags.append("CARB ICE RISK")
+    if wx.density_altitude_ft >= 1500:
+        flags.append("HIGH DENSITY ALTITUDE")
+    flag_txt = f" | Flags: {', '.join(flags)}" if flags else ""
+    return (
+        f"- Active Runway: RWY {wx.active_rwy} ({wx.circuit_dir} south-side circuit) | Observed: {wx.observed_utc}\n"
+        f"- Wind: {wdir}/{wx.wind_speed_kt}{gust} kt (HW {wx.headwind_kt:+.1f} kt, XW {wx.crosswind_kt:.1f} kt {wx.crosswind_from})\n"
+        f"- Temp/Dew: {wx.temp_c}/{wx.dewpoint_c} C | QNH: {wx.qnh_hpa} hPa | DA: {wx.density_altitude_ft} ft\n"
+        f"- Vis/Clouds: {wx.visibility_str} / {wx.clouds_str}{flag_txt}"
+    )
+
+
 def _format_mission_evaluation(evaluation: MissionEvaluation) -> str:
     """Format an instructor mission evaluation concisely for inclusion in Gemini prompts."""
     gates = ", ".join(evaluation.gates_hit) if evaluation.gates_hit else "none"
@@ -217,12 +237,15 @@ class GeminiCoachService:
         progress: ProgressLog,
         latest_flight: MsfsFlightDebrief | None = None,
         mission_eval: MissionEvaluation | None = None,
+        weather: EhleWeather | None = None,
     ) -> str:
         prompt = (
             f"{instructions}\n\n"
             f"## Current Progress JSON\n```json\n{progress.model_dump_json(indent=2)}\n```\n"
             f"Keep formatting concise and clean for an 800x480 e-ink aviation kneeboard."
         )
+        if weather is not None:
+            prompt += f"\n\n## Live EHLE METAR\n{_format_ehle_weather(weather)}"
         if latest_flight is not None:
             prompt += f"\n\n## Latest MSFS 2024 Flight Telemetry\n{_format_flight_telemetry(latest_flight)}"
         if mission_eval is not None:
@@ -272,6 +295,7 @@ class GeminiCoachService:
         instructions: str,
         latest_flight: MsfsFlightDebrief | None = None,
         mission_eval: MissionEvaluation | None = None,
+        weather: EhleWeather | None = None,
     ) -> LessonData:
         if not self.api_key and self.allow_mock:
             md = (
@@ -292,7 +316,9 @@ class GeminiCoachService:
 
         data = await self._call_gemini(
             [{"text": "new day"}],
-            self._build_system_prompt(instructions, progress, latest_flight=latest_flight, mission_eval=mission_eval),
+            self._build_system_prompt(
+                instructions, progress, latest_flight=latest_flight, mission_eval=mission_eval, weather=weather
+            ),
         )
         md = self._extract_text(data)
         first_line = md.splitlines()[0].lstrip("# ").strip() if md else f"Day {progress.next_day}"
@@ -305,11 +331,14 @@ class GeminiCoachService:
         count: int = 10,
         latest_flight: MsfsFlightDebrief | None = None,
         mission_eval: MissionEvaluation | None = None,
+        weather: EhleWeather | None = None,
     ) -> QuizData:
         if not self.api_key and self.allow_mock:
             return _mock_quiz(progress.next_day, count)
 
-        sys_prompt = self._build_system_prompt(instructions, progress, latest_flight=latest_flight, mission_eval=mission_eval)
+        sys_prompt = self._build_system_prompt(
+            instructions, progress, latest_flight=latest_flight, mission_eval=mission_eval, weather=weather
+        )
         prompt = f"quiz me: {count} questions"
         last_err: Exception | None = None
         for attempt in range(2):
@@ -333,18 +362,20 @@ class GeminiCoachService:
         instructions: str,
         latest_flight: MsfsFlightDebrief | None = None,
         mission_eval: MissionEvaluation | None = None,
+        weather: EhleWeather | None = None,
     ) -> tuple[str, list[str]]:
         if not self.api_key and self.allow_mock:
             if mode == "rt_drill":
                 rwy = (
                     latest_flight.ehle.inferred_rwy
                     if latest_flight and latest_flight.ehle.inferred_rwy in ("05", "23")
-                    else "23"
+                    else (weather.active_rwy if weather and weather.active_rwy in ("05", "23") else "23")
                 )
                 circ = "left-hand" if rwy == "05" else "right-hand"
+                qnh = weather.qnh_hpa if weather else 1018
                 reply = (
                     "## EHLE Tower Readback (135.180)\n"
-                    f"'PH-G2, Lelystad Tower, roger, join {circ} downwind Runway {rwy}, report final, QNH 1018.'\n\n"
+                    f"'PH-G2, Lelystad Tower, roger, join {circ} downwind Runway {rwy}, report final, QNH {qnh}.'\n\n"
                     "## Phraseology Tip\n"
                     "- Good callsign & position. Always include QNH readback and south-side circuit direction."
                 )
@@ -399,7 +430,9 @@ class GeminiCoachService:
             ]
         data = await self._call_gemini(
             parts,
-            self._build_system_prompt(instructions, progress, latest_flight=latest_flight, mission_eval=mission_eval),
+            self._build_system_prompt(
+                instructions, progress, latest_flight=latest_flight, mission_eval=mission_eval, weather=weather
+            ),
         )
         text = self._extract_text(data)
         return text, paginate_markdown(text)

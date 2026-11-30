@@ -100,10 +100,10 @@ This repository is the server/e-ink side of the Phase 2 integration (`v1.0` cont
 - **Hardware Emulator (`/emulator`):** Includes `MSFS Debrief` and `Instructor Brief` toolbar buttons, `S1/S2` + `EC11` paging, `S3` / knob-push telemetry-aware PTT coaching (`>=2.0s` WAV safeguard honored) or mission arming.
 
 ### Instructor Pilot & Mission Grading Mode
-- **Modules:** `missions.py` (EHLE RWY `05`/`23` runway-frame transforms, 7-mission catalog, weak-spot + syllabus-day recommender), `mission_grader.py` (deterministic check evaluation & `PASS` / `NEEDS WORK` verdict), and `mission_store.py` (per-profile `mission_state.json` persistence).
+- **Modules:** `missions.py` (EHLE RWY `05`/`23` runway-frame transforms, 9-mission catalog including gusty hover & crosswind landing drills, live-vs-custom MSFS weather prescriptions with carb-ice/DA/gust advisories, and weak-spot + weather + syllabus-day recommender), `mission_grader.py` (deterministic wind-aware check evaluation & `PASS` / `NEEDS WORK` verdict), and `mission_store.py` (per-profile `mission_state.json` persistence).
 - **Mission & Grading Endpoints:**
-  - `GET /api/v1/missions` -> catalog of 7 missions with `is_armed`, `is_recommended`, and latest evaluation summary for active/overridden EHLE runway.
+  - `GET /api/v1/missions` -> catalog of 9 missions with `sim_weather` prescription, `is_armed`, `is_recommended`, and latest evaluation summary for active/overridden EHLE runway.
   - `GET /api/v1/missions/active` -> active mission (`manual` armed or `auto` recommended) plus `last_evaluation`.
   - `POST /api/v1/missions/select` -> arms `mission_id` (or `"auto"`) and optional `rwy_override` (`"auto" | "05" | "23"`).
   - `POST /api/v1/flights/{session_id}/evaluate?mission_id=...` and `GET /api/v1/flights/{session_id}/evaluation` -> grades or retrieves a stored `MissionEvaluation` for a flight.
-  - `GET /api/v1/screen/mission?orientation=landscape|portrait&page=0` -> `4gray` (`96,000` bytes) Instructor Mission Briefing screen with EHLE waypoint map, pass criteria, softkeys `["Prev Msn", "Next Msn", "Arm Msn", "Debrief"]`, and `X-Total-Pages = 7`; graded flights also overlay waypoint hit/miss rings and mission checks onto `GET /api/v1/screen/msfs_debrief`.
+  - `GET /api/v1/screen/mission?orientation=landscape|portrait&page=0` -> `4gray` (`96,000` bytes) Instructor Mission Briefing screen with EHLE waypoint map, `LIVE WX` / `SET MSFS` weather prescription bar, pass criteria, softkeys `["Prev Msn", "Next Msn", "Arm Msn", "Debrief"]`, and `X-Total-Pages = 9`; graded flights also overlay waypoint hit/miss rings and mission checks onto `GET /api/v1/screen/msfs_debrief`.

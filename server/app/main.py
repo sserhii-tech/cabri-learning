@@ -145,11 +145,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         rwy_hint: str | None = None,
     ) -> tuple[MissionBrief, MissionState, str, bool]:
         mstate = _missions_for(prof).load()
-        rec_id = recommend_mission_id(progress)
+        rec_id = recommend_mission_id(progress, wx=wx)
         is_manual = bool(mstate.armed_mission_id and mstate.armed_mission_id in MISSION_IDS)
         active_id = mstate.armed_mission_id if is_manual else rec_id
         rwy = _resolve_mission_rwy(wx, mstate.rwy_override, rwy_hint=rwy_hint)
-        return build_mission_brief(active_id, rwy), mstate, rec_id, is_manual
+        return build_mission_brief(active_id, rwy, wx=wx), mstate, rec_id, is_manual
 
     async def _get_context(prof: ProfileConfig) -> tuple[ProgressLog, str]:
         default_prog, instructions = await upstream.get_instructions_and_default()
@@ -191,7 +191,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         active_mission_id = (
             mstate.armed_mission_id
             if mstate.armed_mission_id and mstate.armed_mission_id in MISSION_IDS
-            else recommend_mission_id(progress)
+            else recommend_mission_id(progress, wx=wx)
         )
         return {
             "ok": True,
@@ -254,10 +254,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         cached: LessonData | None = state["lessons"].get(prof.id)
         if not req.force_refresh and cached and cached.day == progress.next_day:
             return {"day": cached.day, "title": cached.title, "pages": len(cached.pages), "cached": True}
+        wx = await weather_svc.get_weather()
         latest_flight = _msfs_for(prof).get_latest()
         mission_eval = _missions_for(prof).get_evaluation(latest_flight.session_id) if latest_flight else None
         lesson = await gemini.generate_lesson(
-            progress, instructions, latest_flight=latest_flight, mission_eval=mission_eval
+            progress, instructions, latest_flight=latest_flight, mission_eval=mission_eval, weather=wx
         )
         state["lessons"][prof.id] = lesson
         return {"day": lesson.day, "title": lesson.title, "pages": len(lesson.pages), "cached": False}
@@ -278,10 +279,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/quiz/generate", dependencies=[Depends(require_token)])
     async def quiz_generate(req: QuizGenerateRequest, prof: ProfileConfig = Depends(resolve_profile)):
         progress, instructions = await _get_context(prof)
+        wx = await weather_svc.get_weather()
         latest_flight = _msfs_for(prof).get_latest()
         mission_eval = _missions_for(prof).get_evaluation(latest_flight.session_id) if latest_flight else None
         quiz = await gemini.generate_quiz(
-            progress, instructions, count=req.count, latest_flight=latest_flight, mission_eval=mission_eval
+            progress, instructions, count=req.count, latest_flight=latest_flight, mission_eval=mission_eval, weather=wx
         )
         quiz_id = uuid.uuid4().hex[:10]
         state["quizzes"][quiz_id] = quiz
@@ -325,11 +327,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         wx = await weather_svc.get_weather()
         mstore = _missions_for(prof)
         mstate = mstore.load()
-        rec_id = recommend_mission_id(progress)
+        rec_id = recommend_mission_id(progress, wx=wx)
         rwy = _resolve_mission_rwy(wx, mstate.rwy_override)
         circuit_dir = "LH" if rwy == "05" else "RH"
         items: list[MissionCatalogItem] = []
-        for brief in list_mission_briefs(rwy):
+        for brief in list_mission_briefs(rwy, wx=wx):
             last_ev, attempts = mstore.latest_for_mission(brief.id)
             items.append(
                 MissionCatalogItem(
@@ -404,7 +406,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if mstate.armed_mission_id and mstate.armed_mission_id in MISSION_IDS:
             wx = await weather_svc.get_weather()
             rwy = _resolve_mission_rwy(wx, mstate.rwy_override, rwy_hint=saved.ehle.inferred_rwy)
-            brief = build_mission_brief(mstate.armed_mission_id, rwy)
+            brief = build_mission_brief(mstate.armed_mission_id, rwy, wx=wx)
             mission_eval = evaluate_mission(saved, brief)
             valid_session_ids = {s.session_id for s in store.list_summaries(limit=50)}
             mstore.save_evaluation(saved.session_id, mission_eval, valid_session_ids=valid_session_ids)
@@ -502,6 +504,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         mstore = _missions_for(prof)
         mstate = mstore.load()
+        wx = await weather_svc.get_weather()
         if mission_id is not None:
             target_mission_id = mission_id.strip()
             if target_mission_id not in MISSION_IDS:
@@ -510,11 +513,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             target_mission_id = mstate.armed_mission_id
         else:
             progress, _ = await _get_context(prof)
-            target_mission_id = recommend_mission_id(progress)
-
-        wx = await weather_svc.get_weather()
+            target_mission_id = recommend_mission_id(progress, wx=wx)
         rwy = _resolve_mission_rwy(wx, mstate.rwy_override, rwy_hint=flight.ehle.inferred_rwy)
-        brief = build_mission_brief(target_mission_id, rwy)
+        brief = build_mission_brief(target_mission_id, rwy, wx=wx)
         ev = evaluate_mission(flight, brief)
         valid_session_ids = {s.session_id for s in store.list_summaries(limit=50)}
         mstore.save_evaluation(flight.session_id, ev, valid_session_ids=valid_session_ids)
@@ -569,6 +570,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else:
             selected_flight = store.get_latest()
 
+        wx = await weather_svc.get_weather()
         mission_eval = (
             _missions_for(prof).get_evaluation(selected_flight.session_id) if selected_flight else None
         )
@@ -579,6 +581,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             instructions,
             latest_flight=selected_flight,
             mission_eval=mission_eval,
+            weather=wx,
         )
         pcm = await gemini.synthesize_pcm16(reply_text)
         reply_id = uuid.uuid4().hex[:10]
@@ -696,7 +699,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     _missions_for(prof).get_evaluation(latest_flight.session_id) if latest_flight else None
                 )
                 lesson = await gemini.generate_lesson(
-                    progress, instructions, latest_flight=latest_flight, mission_eval=mission_eval
+                    progress, instructions, latest_flight=latest_flight, mission_eval=mission_eval, weather=wx
                 )
                 state["lessons"][prof.id] = lesson
             return renderer.render_lesson_page(lesson, page, orientation), orientation, "1bit", len(lesson.pages), ""
@@ -750,9 +753,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if screen_id == "mission":
             mstore = _missions_for(prof)
             mstate = mstore.load()
-            rec_id = recommend_mission_id(progress)
+            rec_id = recommend_mission_id(progress, wx=wx)
             rwy = _resolve_mission_rwy(wx, mstate.rwy_override)
-            briefs = list_mission_briefs(rwy)
+            briefs = list_mission_briefs(rwy, wx=wx)
             total_missions = len(briefs)
             idx = max(0, min(page, total_missions - 1))
             brief = briefs[idx]
@@ -874,14 +877,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             lesson: LessonData | None = state["lessons"].get(prof.id)
             if lesson is None or lesson.day != progress.next_day:
                 lesson = await gemini.generate_lesson(
-                    progress, instructions, latest_flight=latest_flight, mission_eval=mission_eval
+                    progress, instructions, latest_flight=latest_flight, mission_eval=mission_eval, weather=wx
                 )
                 state["lessons"][prof.id] = lesson
             q1 = await gemini.generate_quiz(
-                progress, instructions, count=10, latest_flight=latest_flight, mission_eval=mission_eval
+                progress, instructions, count=10, latest_flight=latest_flight, mission_eval=mission_eval, weather=wx
             )
             q2 = await gemini.generate_quiz(
-                progress, instructions, count=10, latest_flight=latest_flight, mission_eval=mission_eval
+                progress, instructions, count=10, latest_flight=latest_flight, mission_eval=mission_eval, weather=wx
             )
             man = packer.build_bundle(progress, wx, lesson, [q1, q2])
         return man
