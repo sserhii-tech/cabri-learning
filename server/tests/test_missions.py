@@ -232,3 +232,452 @@ def test_recommend_mission_prioritizes_weak_spots_then_syllabus_day() -> None:
     for day, expected_id in day_cases:
         assert recommend_mission_id(ProgressLog(next_day=day, weak_spots_to_drill=["Unmatched note"])) == expected_id
         assert recommend_mission_id(ProgressLog(next_day=day, weak_spots_to_drill=[])) == expected_id
+
+
+def _make_debrief(**overrides):
+    from app.models import (
+        MsfsEhleSummary,
+        MsfsEnvelopeSummary,
+        MsfsFlightDebrief,
+    )
+
+    defaults = dict(
+        session_id="20261130-120000-test01",
+        started_at_utc="2026-11-30T12:00:00+00:00",
+        ended_at_utc="2026-11-30T12:15:00+00:00",
+        duration_s=900.0,
+        airborne_s=820.0,
+        overall_score=90,
+        hover_segments=[],
+        touchdowns=[],
+        envelope=MsfsEnvelopeSummary(
+            nr_min_rpm=520.0,
+            nr_max_rpm=535.0,
+            nr_in_green_pct=98.5,
+            nr_low_events=0,
+            nr_high_events=0,
+            vrs_risk_events=0,
+            max_map_inhg=24.5,
+            skid_bounce_count=0,
+        ),
+        ehle=MsfsEhleSummary(
+            near_ehle=True,
+            min_distance_nm=0.2,
+            inferred_rwy="23",
+            south_side_pct=98.0,
+            max_agl_ft=520.0,
+        ),
+        track_enu_m=[],
+    )
+    defaults.update(overrides)
+    return MsfsFlightDebrief(**defaults)
+
+
+def _build_circuit_track(mission: MissionBrief, laps: int = 3, skip_codes: set[str] | None = None):
+    from app.models import MsfsTouchdownEvent, MsfsTrackPointENU
+
+    skip = skip_codes or set()
+    track: list[MsfsTrackPointENU] = []
+    touchdowns: list[MsfsTouchdownEvent] = []
+    t = 0.0
+    for _lap in range(laps):
+        track.append(MsfsTrackPointENU(t_rel_s=t, east_m=0.0, north_m=0.0, skid_agl_ft=0.0, ias_kt=0.0, phase="ground"))
+        t += 10.0
+        for wp in mission.waypoints:
+            if wp.code in skip or wp.code == "PAD":
+                continue
+            phase = "climb" if wp.code == "DEP" else ("cruise" if wp.code == "DW" else "descent_approach")
+            agl = wp.target_agl_ft if wp.target_agl_ft is not None else 500.0
+            ias = wp.target_ias_kt if wp.target_ias_kt is not None else 70.0
+            track.append(
+                MsfsTrackPointENU(
+                    t_rel_s=t,
+                    east_m=wp.east_m,
+                    north_m=wp.north_m,
+                    skid_agl_ft=agl,
+                    ias_kt=ias,
+                    phase=phase,
+                )
+            )
+            t += 40.0
+        track.append(MsfsTrackPointENU(t_rel_s=t, east_m=0.0, north_m=0.0, skid_agl_ft=0.0, ias_kt=2.0, phase="ground"))
+        touchdowns.append(
+            MsfsTouchdownEvent(
+                t_rel_s=t,
+                vertical_speed_fpm=-90.0,
+                groundspeed_kt=2.0,
+                lateral_speed_kt=0.6,
+            )
+        )
+        t += 10.0
+    return track, touchdowns
+
+
+def test_grade_ehle_circuit_3tng_passes_on_clean_rwy23_and_rwy05() -> None:
+    from app.mission_grader import evaluate_mission
+
+    for rwy, expected_dir in (("23", "RH"), ("05", "LH")):
+        mission = build_mission_brief("ehle_circuit_3tng", rwy=rwy)
+        track, touchdowns = _build_circuit_track(mission, laps=3)
+        debrief = _make_debrief(
+            ehle={
+                "near_ehle": True,
+                "min_distance_nm": 0.1,
+                "inferred_rwy": rwy,
+                "south_side_pct": 97.5,
+                "max_agl_ft": 520.0,
+            },
+            track_enu_m=track,
+            touchdowns=touchdowns,
+        )
+        ev = evaluate_mission(debrief, mission)
+        assert ev.mission_id == "ehle_circuit_3tng"
+        assert ev.rwy == rwy
+        assert ev.circuit_dir == expected_dir
+        assert ev.verdict == "PASS"
+        assert ev.score == 100
+        assert ev.completed_laps == 3
+        assert ev.gates_hit == ["DEP", "DW", "BASE", "FINAL"]
+        assert ev.failed_weak_spots == []
+        assert ev.evaluated_at_utc
+        assert all(c.status == "pass" for c in ev.checks)
+
+
+def test_grade_ehle_circuit_3tng_fails_on_north_side_skipped_gate_few_tngs_drift_and_vrs() -> None:
+    from app.mission_grader import evaluate_mission
+    from app.models import MsfsTouchdownEvent, MsfsTrackPointENU
+
+    mission = build_mission_brief("ehle_circuit_3tng", rwy="23")
+    clean_track, clean_tds = _build_circuit_track(mission, laps=3)
+
+    # 1. North-side violation (<75% south -> critical fail)
+    north_debrief = _make_debrief(
+        ehle={"near_ehle": True, "inferred_rwy": "23", "south_side_pct": 45.0, "max_agl_ft": 500.0},
+        track_enu_m=clean_track,
+        touchdowns=clean_tds,
+    )
+    ev_north = evaluate_mission(north_debrief, mission)
+    assert ev_north.verdict == "NEEDS WORK"
+    south_chk = next(c for c in ev_north.checks if c.id == "ehle_south")
+    assert south_chk.status == "fail" and south_chk.critical is True
+
+    # 2. Skipped BASE gate -> circuit_gates fails with 0 laps
+    skip_track, skip_tds = _build_circuit_track(mission, laps=3, skip_codes={"BASE"})
+    ev_skip = evaluate_mission(_make_debrief(track_enu_m=skip_track, touchdowns=skip_tds), mission)
+    gate_chk = next(c for c in ev_skip.checks if c.id == "circuit_gates")
+    assert gate_chk.status == "fail"
+    assert ev_skip.completed_laps == 0
+    assert "BASE" not in ev_skip.gates_hit
+
+    # 2b. Wrong-order circuit (FINAL -> BASE -> DW -> DEP) -> 0 laps, fails
+    rev_track = [
+        MsfsTrackPointENU(
+            t_rel_s=float(i * 30),
+            east_m=wp.east_m,
+            north_m=wp.north_m,
+            skid_agl_ft=wp.target_agl_ft or 500.0,
+            ias_kt=wp.target_ias_kt or 70.0,
+            phase="cruise",
+        )
+        for i, wp in enumerate(reversed(mission.waypoints))
+    ]
+    ev_rev = evaluate_mission(_make_debrief(track_enu_m=rev_track, touchdowns=clean_tds), mission)
+    assert next(c for c in ev_rev.checks if c.id == "circuit_gates").status == "fail"
+    assert ev_rev.completed_laps == 0
+
+    # 3. Double bounce must not inflate T&G count (2 real T&Gs + 1 bounce = 2, fails >=3)
+    two_lap_track, two_tds = _build_circuit_track(mission, laps=2)
+    bounce_td = MsfsTouchdownEvent(
+        t_rel_s=two_tds[0].t_rel_s + 1.0,
+        vertical_speed_fpm=-110.0,
+        groundspeed_kt=2.5,
+        lateral_speed_kt=0.8,
+    )
+    ev_bounce = evaluate_mission(
+        _make_debrief(track_enu_m=two_lap_track, touchdowns=[two_tds[0], bounce_td, two_tds[1]]),
+        mission,
+    )
+    td_cnt_chk = next(c for c in ev_bounce.checks if c.id == "td_count")
+    assert td_cnt_chk.status == "fail"
+    assert any("touch-and-gos" in ws.lower() for ws in ev_bounce.failed_weak_spots)
+
+    # 4. Excessive touchdown drift + VSI -> td_smooth fails
+    bad_tds = [
+        MsfsTouchdownEvent(t_rel_s=td.t_rel_s, vertical_speed_fpm=-280.0, groundspeed_kt=8.5, lateral_speed_kt=3.5)
+        for td in clean_tds
+    ]
+    ev_drift = evaluate_mission(_make_debrief(track_enu_m=clean_track, touchdowns=bad_tds), mission)
+    smooth_chk = next(c for c in ev_drift.checks if c.id == "td_smooth")
+    assert smooth_chk.status == "fail"
+
+    # 5. VRS event on an otherwise perfect flight forces NEEDS WORK despite score >= 75
+    ev_vrs = evaluate_mission(
+        _make_debrief(
+            track_enu_m=clean_track,
+            touchdowns=clean_tds,
+            envelope={"nr_in_green_pct": 99.0, "vrs_risk_events": 1, "max_map_inhg": 24.0, "skid_bounce_count": 0},
+        ),
+        mission,
+    )
+    assert ev_vrs.score >= 75
+    assert ev_vrs.verdict == "NEEDS WORK"
+    vrs_chk = next(c for c in ev_vrs.checks if c.id == "env_vrs")
+    assert vrs_chk.status == "fail" and vrs_chk.critical is True
+
+    # 6. Multi-failure + empty track / zero touchdowns caps failed_weak_spots at 3 and deduplicates
+    ev_multi = evaluate_mission(
+        _make_debrief(
+            ehle={"near_ehle": False, "south_side_pct": 10.0, "max_agl_ft": 100.0},
+            track_enu_m=[],
+            touchdowns=[],
+            envelope={"nr_in_green_pct": 70.0, "nr_low_events": 2, "vrs_risk_events": 2, "skid_bounce_count": 4},
+        ),
+        mission,
+    )
+    assert ev_multi.verdict == "NEEDS WORK"
+    assert len(ev_multi.failed_weak_spots) == 3
+    assert len({ws.lower() for ws in ev_multi.failed_weak_spots}) == 3
+
+
+def test_grade_hover_box_precision_setdowns_and_takeoff_vy() -> None:
+    from app.mission_grader import evaluate_mission
+    from app.models import MsfsHoverSegment, MsfsTouchdownEvent, MsfsTrackPointENU
+
+    # --- hover_box ---
+    hover_mission = build_mission_brief("hover_box", rwy="23")
+    pad = hover_mission.waypoints[0]
+    good_hover = _make_debrief(
+        hover_segments=[
+            MsfsHoverSegment(
+                duration_s=55.0,
+                mean_skid_agl_ft=3.2,
+                mean_drift_radius_m=1.2,
+                heading_span_deg=12.0,
+            )
+        ],
+        track_enu_m=[
+            MsfsTrackPointENU(t_rel_s=10.0, east_m=pad.east_m, north_m=pad.north_m, skid_agl_ft=3.2, phase="hover")
+        ],
+    )
+    ev_hover_ok = evaluate_mission(good_hover, hover_mission)
+    assert ev_hover_ok.verdict == "PASS"
+    assert ev_hover_ok.score == 100
+    assert ev_hover_ok.gates_hit == ["PAD"]
+
+    ev_hover_bad = evaluate_mission(
+        _make_debrief(
+            hover_segments=[
+                MsfsHoverSegment(
+                    duration_s=20.0,
+                    mean_skid_agl_ft=8.5,
+                    mean_drift_radius_m=4.2,
+                    heading_span_deg=45.0,
+                )
+            ]
+        ),
+        hover_mission,
+    )
+    assert ev_hover_bad.verdict == "NEEDS WORK"
+    assert len(ev_hover_bad.failed_weak_spots) == 3
+
+    ev_hover_zero = evaluate_mission(_make_debrief(hover_segments=[]), hover_mission)
+    assert ev_hover_zero.verdict == "NEEDS WORK"
+    assert any(c.critical and c.status == "fail" for c in ev_hover_zero.checks)
+
+    # --- precision_setdowns ---
+    td_mission = build_mission_brief("precision_setdowns", rwy="23")
+    good_tds = [
+        MsfsTouchdownEvent(t_rel_s=30.0, vertical_speed_fpm=-100.0, groundspeed_kt=2.0, lateral_speed_kt=0.5),
+        MsfsTouchdownEvent(t_rel_s=90.0, vertical_speed_fpm=-130.0, groundspeed_kt=3.0, lateral_speed_kt=1.0),
+        MsfsTouchdownEvent(t_rel_s=150.0, vertical_speed_fpm=-90.0, groundspeed_kt=1.5, lateral_speed_kt=0.4),
+    ]
+    ev_td_ok = evaluate_mission(_make_debrief(touchdowns=good_tds), td_mission)
+    assert ev_td_ok.verdict == "PASS"
+    assert ev_td_ok.score == 100
+
+    ev_td_bad = evaluate_mission(
+        _make_debrief(
+            touchdowns=[
+                MsfsTouchdownEvent(t_rel_s=30.0, vertical_speed_fpm=-240.0, groundspeed_kt=6.5, lateral_speed_kt=2.8),
+                MsfsTouchdownEvent(t_rel_s=90.0, vertical_speed_fpm=-120.0, groundspeed_kt=2.0, lateral_speed_kt=0.5),
+            ]
+        ),
+        td_mission,
+    )
+    assert ev_td_bad.verdict == "NEEDS WORK"
+    assert next(c for c in ev_td_bad.checks if c.id == "td_count").status == "fail"
+    assert next(c for c in ev_td_bad.checks if c.id == "td_smooth").status == "fail"
+
+    ev_td_zero = evaluate_mission(_make_debrief(touchdowns=[]), td_mission)
+    assert ev_td_zero.verdict == "NEEDS WORK"
+    assert next(c for c in ev_td_zero.checks if c.id == "td_count").critical is True
+    assert next(c for c in ev_td_zero.checks if c.id == "td_smooth").critical is True
+
+    # --- takeoff_vy_climb ---
+    vy_mission = build_mission_brief("takeoff_vy_climb", rwy="05")
+    vy_track = [
+        MsfsTrackPointENU(t_rel_s=0.0, east_m=0.0, north_m=0.0, skid_agl_ft=0.0, ias_kt=0.0, phase="ground"),
+        MsfsTrackPointENU(t_rel_s=5.0, east_m=10.0, north_m=10.0, skid_agl_ft=4.0, ias_kt=5.0, phase="hover"),
+        MsfsTrackPointENU(t_rel_s=15.0, east_m=150.0, north_m=150.0, skid_agl_ft=120.0, ias_kt=48.0, phase="climb"),
+        MsfsTrackPointENU(t_rel_s=25.0, east_m=400.0, north_m=400.0, skid_agl_ft=300.0, ias_kt=52.0, phase="climb"),
+    ]
+    ev_vy_ok = evaluate_mission(_make_debrief(track_enu_m=vy_track), vy_mission)
+    assert ev_vy_ok.verdict == "PASS"
+    assert ev_vy_ok.score == 100
+
+    ev_vy_bad = evaluate_mission(
+        _make_debrief(
+            track_enu_m=[
+                MsfsTrackPointENU(t_rel_s=0.0, east_m=0.0, north_m=0.0, skid_agl_ft=120.0, ias_kt=28.0, phase="climb"),
+            ],
+            envelope={"nr_in_green_pct": 98.0, "nr_low_events": 1, "max_map_inhg": 28.0, "vrs_risk_events": 0},
+        ),
+        vy_mission,
+    )
+    assert ev_vy_bad.verdict == "NEEDS WORK"
+    assert next(c for c in ev_vy_bad.checks if c.id == "to_count").status == "fail"
+    assert next(c for c in ev_vy_bad.checks if c.id == "to_count").critical is True
+    assert next(c for c in ev_vy_bad.checks if c.id == "climb_ias").status == "fail"
+    assert next(c for c in ev_vy_bad.checks if c.id == "env_nr").critical is True
+    assert next(c for c in ev_vy_bad.checks if c.id == "env_map").status == "fail"
+
+
+def test_grade_steep_approach_pedal_turns_and_checkride() -> None:
+    from app.mission_grader import evaluate_mission
+    from app.models import MsfsHoverSegment, MsfsTouchdownEvent
+
+    # --- steep_approach ---
+    steep_mission = build_mission_brief("steep_approach", rwy="23")
+    steep_tds = [
+        MsfsTouchdownEvent(t_rel_s=60.0, vertical_speed_fpm=-110.0, groundspeed_kt=2.5, lateral_speed_kt=0.8),
+        MsfsTouchdownEvent(t_rel_s=180.0, vertical_speed_fpm=-140.0, groundspeed_kt=3.2, lateral_speed_kt=1.2),
+    ]
+    ev_steep_ok = evaluate_mission(
+        _make_debrief(
+            ehle={"near_ehle": True, "south_side_pct": 96.0, "max_agl_ft": 320.0},
+            touchdowns=steep_tds,
+        ),
+        steep_mission,
+    )
+    assert ev_steep_ok.verdict == "PASS"
+    assert ev_steep_ok.score == 100
+
+    ev_steep_vrs = evaluate_mission(
+        _make_debrief(
+            ehle={"near_ehle": True, "south_side_pct": 96.0, "max_agl_ft": 320.0},
+            touchdowns=steep_tds,
+            envelope={"nr_in_green_pct": 99.0, "vrs_risk_events": 1, "skid_bounce_count": 0},
+        ),
+        steep_mission,
+    )
+    assert ev_steep_vrs.verdict == "NEEDS WORK"
+    assert next(c for c in ev_steep_vrs.checks if c.id == "env_vrs").critical is True
+
+    ev_steep_low = evaluate_mission(
+        _make_debrief(
+            ehle={"near_ehle": True, "south_side_pct": 96.0, "max_agl_ft": 180.0},
+            touchdowns=steep_tds,
+        ),
+        steep_mission,
+    )
+    assert next(c for c in ev_steep_low.checks if c.id == "steep_approaches").status == "fail"
+
+    # --- crosswind_hover_turns ---
+    turns_mission = build_mission_brief("crosswind_hover_turns", rwy="23")
+    ev_turns_ok = evaluate_mission(
+        _make_debrief(
+            hover_segments=[
+                MsfsHoverSegment(
+                    duration_s=70.0,
+                    mean_skid_agl_ft=3.5,
+                    mean_drift_radius_m=1.9,
+                    heading_span_deg=240.0,
+                )
+            ]
+        ),
+        turns_mission,
+    )
+    assert ev_turns_ok.verdict == "PASS"
+    assert ev_turns_ok.score == 100
+
+    ev_turns_bad = evaluate_mission(
+        _make_debrief(
+            hover_segments=[
+                MsfsHoverSegment(
+                    duration_s=40.0,
+                    mean_skid_agl_ft=3.5,
+                    mean_drift_radius_m=3.9,
+                    heading_span_deg=80.0,
+                )
+            ]
+        ),
+        turns_mission,
+    )
+    assert ev_turns_bad.verdict == "NEEDS WORK"
+    assert next(c for c in ev_turns_bad.checks if c.id == "pedal_sweep").status == "fail"
+
+    # --- ppl_checkride_sortie ---
+    chk_mission = build_mission_brief("ppl_checkride_sortie", rwy="23")
+    chk_track, chk_tds = _build_circuit_track(chk_mission, laps=2)
+    ev_chk_ok = evaluate_mission(
+        _make_debrief(
+            hover_segments=[
+                MsfsHoverSegment(
+                    duration_s=35.0,
+                    mean_skid_agl_ft=3.0,
+                    mean_drift_radius_m=1.5,
+                    heading_span_deg=15.0,
+                )
+            ],
+            ehle={"near_ehle": True, "inferred_rwy": "23", "south_side_pct": 97.0, "max_agl_ft": 520.0},
+            envelope={
+                "nr_in_green_pct": 98.5,
+                "nr_low_events": 0,
+                "nr_high_events": 0,
+                "vrs_risk_events": 0,
+                "max_map_inhg": 25.0,
+                "skid_bounce_count": 0,
+            },
+            track_enu_m=chk_track,
+            touchdowns=chk_tds,
+        ),
+        chk_mission,
+    )
+    assert ev_chk_ok.verdict == "PASS"
+    assert ev_chk_ok.score == 100
+    assert ev_chk_ok.completed_laps == 2
+
+    ev_chk_no_hover = evaluate_mission(
+        _make_debrief(
+            hover_segments=[],
+            ehle={"near_ehle": True, "inferred_rwy": "23", "south_side_pct": 97.0, "max_agl_ft": 520.0},
+            envelope={"nr_in_green_pct": 98.5, "vrs_risk_events": 0, "max_map_inhg": 25.0, "skid_bounce_count": 0},
+            track_enu_m=chk_track,
+            touchdowns=chk_tds,
+        ),
+        chk_mission,
+    )
+    assert ev_chk_no_hover.verdict == "NEEDS WORK"
+    assert next(c for c in ev_chk_no_hover.checks if c.id == "chk_hover").critical is True
+
+    ev_chk_nr_fail = evaluate_mission(
+        _make_debrief(
+            hover_segments=[
+                MsfsHoverSegment(duration_s=35.0, mean_skid_agl_ft=3.0, mean_drift_radius_m=1.5, heading_span_deg=15.0)
+            ],
+            ehle={"near_ehle": True, "inferred_rwy": "23", "south_side_pct": 97.0, "max_agl_ft": 520.0},
+            envelope={
+                "nr_in_green_pct": 96.0,
+                "nr_low_events": 1,
+                "nr_high_events": 0,
+                "vrs_risk_events": 0,
+                "max_map_inhg": 25.0,
+                "skid_bounce_count": 0,
+            },
+            track_enu_m=chk_track,
+            touchdowns=chk_tds,
+        ),
+        chk_mission,
+    )
+    assert ev_chk_nr_fail.verdict == "NEEDS WORK"
+    assert next(c for c in ev_chk_nr_fail.checks if c.id == "env_nr").critical is True
