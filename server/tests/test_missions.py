@@ -1376,3 +1376,34 @@ def test_mission_brief_and_graded_msfs_debrief_4gray_screens_and_emulator(tmp_pa
     assert 'id="missionBriefBtn"' in r_emu.text
     assert "/api/v1/missions/select" in r_emu.text
     assert '"mission"' in r_emu.text
+
+
+def test_home_rotary_pills_highlight_missions_debrief_and_settings(tmp_path: Path):
+    from fastapi.testclient import TestClient
+    from app.config import Settings
+    from app.main import create_app
+
+    settings = Settings(
+        _env_file=None,
+        device_token="secret-tok",
+        gemini_api_key="",
+        github_token="",
+        data_dir=tmp_path,
+        allow_mock_ai=True,
+    )
+    client = TestClient(create_app(settings))
+    headers = {"Authorization": "Bearer secret-tok"}
+    frames = []
+    for cur in (4, 5, 6):
+        resp = client.get(f"/api/v1/screen/home?orientation=portrait&cursor={cur}", headers=headers)
+        assert resp.status_code == 200
+        assert len(resp.content) == 48000
+        frames.append(resp.content)
+    assert len(set(frames)) == 3
+
+    emu = client.get("/emulator")
+    assert emu.status_code == 200
+    assert 'if (screenId === "home") return 7;' in emu.text
+    assert 'state.screen === "home" && state.cursor === 4' in emu.text
+    assert 'state.screen === "home" && state.cursor === 5' in emu.text
+    assert 'state.screen === "home" && state.cursor === 6' in emu.text

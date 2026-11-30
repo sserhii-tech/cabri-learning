@@ -864,7 +864,7 @@ document.getElementById("idleBtn").addEventListener("click", () => { state.orien
 document.getElementById("syncOfflineBtn").addEventListener("click", () => withBusy("Syncing Offline Pack...", syncOfflinePack));
 document.getElementById("offlineToggle").addEventListener("change", (e) => { state.offline = e.target.checked; log(`Mode: ${state.offline ? "OFFLINE" : "ONLINE"}`); fetchScreen(state.screen); });
 function encoderMenuSize(screenId) {
-  if (screenId === "home") return 5;
+  if (screenId === "home") return 7;
   if (screenId === "checklist") return Math.max(1, state.totalPages);
   if (screenId === "lesson" || screenId === "ptt" || screenId === "msfs_debrief" || screenId === "mission") return 0;
   if (screenId === "idle") return 0;
@@ -906,6 +906,12 @@ document.getElementById("encPush").addEventListener("click", () => {
       state.orientation = "portrait";
       await fetchScreen("home");
     } else if (state.screen === "home" && state.cursor === 4) {
+      await openMissionBrief();
+    } else if (state.screen === "home" && state.cursor === 5) {
+      state.orientation = "landscape";
+      state.page = 0;
+      await fetchScreen("msfs_debrief");
+    } else if (state.screen === "home" && state.cursor === 6) {
       state.orientation = "portrait";
       await fetchScreen("settings");
     } else if (state.screen === "checklist") {

@@ -247,19 +247,39 @@ class EinkRenderer:
         draw.text((28, y2 + 70), "ATIS 120.730  |  DEL 123.680  |  TWR 135.180", fill=0, font=self.f_xs)
 
         # Top weak spots
-        y3 = y2 + 114
+        y3 = y2 + 110
         draw.text((18, y3), "WEAK SPOTS TO DRILL", fill=0, font=self.f_b_md)
-        y3 += 30
+        y3 += 28
+        spots_max_y = cy_max - 58
         spots = progress.weak_spots_to_drill[:4] or ["No weak spots logged yet!"]
         for spot in spots:
-            y3 = self._draw_wrapped(draw, f"- {spot}", 22, y3, cw - 40, cy_max - 26, self.f_sm, 22)
-            y3 += 6
+            if y3 + 22 > spots_max_y:
+                break
+            y3 = self._draw_wrapped(draw, f"- {spot}", 22, y3, cw - 40, spots_max_y, self.f_sm, 22)
+            y3 += 4
 
-        set_sel = cursor == 4
-        pill_x0, pill_y0, pill_x1, pill_y1 = cw - 118, cy_max - 30, cw - 14, cy_max - 4
-        draw.rounded_rectangle([pill_x0, pill_y0, pill_x1, pill_y1], radius=5, fill=(0 if set_sel else 255), outline=0, width=2)
-        draw.text((pill_x0 + 12, pill_y0 + 4), "Settings", fill=(255 if set_sel else 0), font=self.f_b_sm)
-        draw.text((18, cy_max - 24), "Knob: Navigate | PTT: Voice | 2x HOME: Flip", fill=0, font=self.f_xs)
+        draw.text((18, cy_max - 54), "Knob: Navigate & Push | PTT: Voice | 2x HOME: Flip", fill=0, font=self.f_xs)
+        footer_pills = ((4, "Missions"), (5, "Debrief"), (6, "Settings"))
+        gap = 10
+        usable_w = (cw - 28) - gap * (len(footer_pills) - 1)
+        pill_w = usable_w // len(footer_pills)
+        pill_y0, pill_y1 = cy_max - 34, cy_max - 6
+        for i, (pill_cursor, pill_label) in enumerate(footer_pills):
+            px0 = 14 + i * (pill_w + gap)
+            px1 = (cw - 14) if i == len(footer_pills) - 1 else (px0 + pill_w)
+            selected = cursor == pill_cursor
+            draw.rounded_rectangle(
+                [px0, pill_y0, px1, pill_y1],
+                radius=5,
+                fill=(0 if selected else 255),
+                outline=0,
+                width=2,
+            )
+            tb = draw.textbbox((0, 0), pill_label, font=self.f_b_sm)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            tx = px0 + max(6, ((px1 - px0) - tw) // 2)
+            ty = pill_y0 + ((pill_y1 - pill_y0) - th) // 2 - tb[1]
+            draw.text((tx, ty), pill_label, fill=(255 if selected else 0), font=self.f_b_sm)
         return img
 
     def render_lesson_page(self, lesson: LessonData, page_idx: int, orientation: Orientation = "portrait") -> Image.Image:
