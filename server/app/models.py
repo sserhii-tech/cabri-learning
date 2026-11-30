@@ -244,3 +244,88 @@ class MsfsFlightSummary(BaseModel):
     weak_spot_count: int = 0
     touchdown_count: int = 0
     hover_count: int = 0
+    mission_id: str | None = None
+    mission_verdict: Literal["PASS", "NEEDS WORK"] | None = None
+    mission_score: int | None = None
+
+
+class MissionWaypoint(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    code: str
+    label: str
+    east_m: float
+    north_m: float
+    radius_m: float = 350.0
+    target_agl_ft: float | None = None
+    target_ias_kt: float | None = None
+
+
+class MissionBrief(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    title: str
+    short_title: str
+    rwy: Literal["05", "23"]
+    circuit_dir: Literal["LH", "RH"]
+    syllabus_days: str
+    summary: str
+    criteria_lines: list[str]
+    waypoints: list[MissionWaypoint]
+
+
+class MissionCheckResult(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    category: Literal["waypoints", "speed_alt", "takeoff", "touchdown", "hover", "envelope"]
+    label: str
+    status: Literal["pass", "warn", "fail"]
+    critical: bool = False
+    measured: str
+    target: str
+    weak_spot: str | None = None
+
+
+class MissionEvaluation(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    mission_id: str
+    mission_title: str
+    rwy: Literal["05", "23"]
+    circuit_dir: Literal["LH", "RH"]
+    session_id: str
+    evaluated_at_utc: str
+    score: int = Field(ge=0, le=100)
+    verdict: Literal["PASS", "NEEDS WORK"]
+    checks: list[MissionCheckResult]
+    gates_hit: list[str] = Field(default_factory=list)
+    completed_laps: int = 0
+    failed_weak_spots: list[str] = Field(default_factory=list)
+
+
+class MissionSelectRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    mission_id: str
+    rwy_override: Literal["auto", "05", "23"] | None = None
+
+
+class MissionState(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    armed_mission_id: str | None = None
+    rwy_override: Literal["auto", "05", "23"] = "auto"
+    evaluations: dict[str, MissionEvaluation] = Field(default_factory=dict)
+
+
+class MissionCatalogItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    mission: MissionBrief
+    is_armed: bool = False
+    is_recommended: bool = False
+    last_verdict: Literal["PASS", "NEEDS WORK"] | None = None
+    last_score: int | None = None
+    attempt_count: int = 0
