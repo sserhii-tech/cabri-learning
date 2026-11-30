@@ -43,22 +43,24 @@ def _evaluate_ordered_gates(
     if not track or not waypoints:
         return ([], 0)
 
+    ordered_track = sorted(track, key=lambda pt: pt.t_rel_s)
     ever_hit: set[str] = set()
     next_idx = 0
     completed_laps = 0
 
-    for pt in track:
+    for pt in ordered_track:
         if not _is_airborne(pt):
             continue
         for wp in waypoints:
             if math.hypot(pt.east_m - wp.east_m, pt.north_m - wp.north_m) <= wp.radius_m:
                 ever_hit.add(wp.code)
-        target = waypoints[next_idx]
-        if math.hypot(pt.east_m - target.east_m, pt.north_m - target.north_m) <= target.radius_m:
-            next_idx += 1
-            if next_idx == len(waypoints):
-                completed_laps += 1
-                next_idx = 0
+        if len(waypoints) > 1:
+            target = waypoints[next_idx]
+            if math.hypot(pt.east_m - target.east_m, pt.north_m - target.north_m) <= target.radius_m:
+                next_idx += 1
+                if next_idx == len(waypoints):
+                    completed_laps += 1
+                    next_idx = 0
 
     gates_hit = [wp.code for wp in waypoints if wp.code in ever_hit]
     return (gates_hit, completed_laps)
@@ -69,19 +71,21 @@ def _count_takeoffs(track: list[MsfsTrackPointENU]) -> int:
     if len(track) < 2:
         return 0
 
+    ordered_track = sorted(track, key=lambda pt: pt.t_rel_s)
     takeoffs = 0
-    grounded = track[0].phase == "ground" or track[0].skid_agl_ft < 2.0
-    prev = track[0]
+    first = ordered_track[0]
+    grounded = (first.phase == "ground" and first.skid_agl_ft < 5.0) or first.skid_agl_ft < 2.0
+    prev = first
 
-    for curr in track[1:]:
+    for curr in ordered_track[1:]:
         if grounded:
-            if (prev.phase == "ground" and curr.phase != "ground") or (
-                prev.skid_agl_ft < 2.0 and curr.skid_agl_ft >= 5.0
-            ):
+            if (prev.phase == "ground" and curr.phase != "ground") or curr.skid_agl_ft >= 5.0:
                 takeoffs += 1
                 grounded = False
         else:
-            if (curr.phase == "ground" and curr.skid_agl_ft < 5.0) or curr.skid_agl_ft < 0.5:
+            if (curr.phase == "ground" and curr.skid_agl_ft < 5.0) or (
+                curr.skid_agl_ft < 2.0 and prev.skid_agl_ft >= 2.0
+            ):
                 grounded = True
         prev = curr
 

@@ -681,3 +681,91 @@ def test_grade_steep_approach_pedal_turns_and_checkride() -> None:
     )
     assert ev_chk_nr_fail.verdict == "NEEDS WORK"
     assert next(c for c in ev_chk_nr_fail.checks if c.id == "env_nr").critical is True
+
+
+def test_grader_edge_cases_unsorted_track_gradual_takeoff_single_wp_and_errors() -> None:
+    from app.mission_grader import _count_takeoffs, evaluate_mission
+    from app.models import MsfsHoverSegment, MsfsTrackPointENU
+
+    # 1. Unsorted track_enu_m timestamps still pass ordered circuit gates & takeoff count
+    ckt_mission = build_mission_brief("ehle_circuit_3tng", rwy="23")
+    track, tds = _build_circuit_track(ckt_mission, laps=3)
+    shuffled_track = list(reversed(track))
+    ev_unsorted = evaluate_mission(_make_debrief(track_enu_m=shuffled_track, touchdowns=tds), ckt_mission)
+    assert ev_unsorted.verdict == "PASS"
+    assert ev_unsorted.completed_laps == 3
+    assert ev_unsorted.gates_hit == ["DEP", "DW", "BASE", "FINAL"]
+
+    vy_mission = build_mission_brief("takeoff_vy_climb", rwy="05")
+    unsorted_vy_track = [
+        MsfsTrackPointENU(t_rel_s=20.0, east_m=300.0, north_m=300.0, skid_agl_ft=250.0, ias_kt=50.0, phase="climb"),
+        MsfsTrackPointENU(t_rel_s=0.0, east_m=0.0, north_m=0.0, skid_agl_ft=0.0, ias_kt=0.0, phase="ground"),
+        MsfsTrackPointENU(t_rel_s=10.0, east_m=100.0, north_m=100.0, skid_agl_ft=80.0, ias_kt=48.0, phase="climb"),
+    ]
+    ev_vy_unsorted = evaluate_mission(_make_debrief(track_enu_m=unsorted_vy_track), vy_mission)
+    assert ev_vy_unsorted.verdict == "PASS"
+    assert next(c for c in ev_vy_unsorted.checks if c.id == "to_count").status == "pass"
+
+    # 2. Gradual lift-off (1.0 -> 3.0 -> 6.0 ft) with phase="hover" or phase="ground"
+    gradual_hover = [
+        MsfsTrackPointENU(t_rel_s=0.0, east_m=0.0, north_m=0.0, skid_agl_ft=1.0, ias_kt=0.0, phase="hover"),
+        MsfsTrackPointENU(t_rel_s=2.0, east_m=0.0, north_m=0.0, skid_agl_ft=3.0, ias_kt=5.0, phase="hover"),
+        MsfsTrackPointENU(t_rel_s=4.0, east_m=10.0, north_m=10.0, skid_agl_ft=6.0, ias_kt=50.0, phase="hover"),
+    ]
+    assert _count_takeoffs(gradual_hover) == 1
+
+    gradual_ground = [
+        MsfsTrackPointENU(t_rel_s=0.0, east_m=0.0, north_m=0.0, skid_agl_ft=0.0, ias_kt=0.0, phase="ground"),
+        MsfsTrackPointENU(t_rel_s=2.0, east_m=0.0, north_m=0.0, skid_agl_ft=3.0, ias_kt=5.0, phase="ground"),
+        MsfsTrackPointENU(t_rel_s=4.0, east_m=10.0, north_m=10.0, skid_agl_ft=6.0, ias_kt=50.0, phase="ground"),
+    ]
+    assert _count_takeoffs(gradual_ground) == 1
+
+    # Normal low hover transition must not double-count
+    low_hover_to = [
+        MsfsTrackPointENU(t_rel_s=0.0, east_m=0.0, north_m=0.0, skid_agl_ft=0.0, phase="ground"),
+        MsfsTrackPointENU(t_rel_s=1.0, east_m=0.0, north_m=0.0, skid_agl_ft=1.5, phase="hover"),
+        MsfsTrackPointENU(t_rel_s=2.0, east_m=0.0, north_m=0.0, skid_agl_ft=1.8, phase="hover"),
+        MsfsTrackPointENU(t_rel_s=3.0, east_m=0.0, north_m=0.0, skid_agl_ft=6.0, phase="climb"),
+    ]
+    assert _count_takeoffs(low_hover_to) == 1
+
+    # 3. Single-waypoint missions do not inflate completed_laps
+    hover_mission = build_mission_brief("hover_box", rwy="23")
+    pad = hover_mission.waypoints[0]
+    pad_track = [
+        MsfsTrackPointENU(t_rel_s=float(i), east_m=pad.east_m, north_m=pad.north_m, skid_agl_ft=3.5, phase="hover")
+        for i in range(60)
+    ]
+    ev_pad = evaluate_mission(
+        _make_debrief(
+            hover_segments=[
+                MsfsHoverSegment(duration_s=60.0, mean_skid_agl_ft=3.5, mean_drift_radius_m=1.0, heading_span_deg=10.0)
+            ],
+            track_enu_m=pad_track,
+        ),
+        hover_mission,
+    )
+    assert ev_pad.verdict == "PASS"
+    assert ev_pad.gates_hit == ["PAD"]
+    assert ev_pad.completed_laps == 0
+
+    # 4. Unknown mission_id raises ValueError
+    bad_mission = hover_mission.model_copy(update={"id": "unknown_mission_xyz"})
+    with pytest.raises(ValueError, match="Unsupported mission id"):
+        evaluate_mission(_make_debrief(), bad_mission)
+
+    # 5. ehle.south_side_pct=None triggers critical failure cleanly
+    ev_none_south = evaluate_mission(
+        _make_debrief(
+            ehle={"near_ehle": True, "inferred_rwy": "23", "south_side_pct": None, "max_agl_ft": 500.0},
+            track_enu_m=track,
+            touchdowns=tds,
+        ),
+        ckt_mission,
+    )
+    assert ev_none_south.verdict == "NEEDS WORK"
+    south_chk = next(c for c in ev_none_south.checks if c.id == "ehle_south")
+    assert south_chk.status == "fail"
+    assert south_chk.critical is True
+    assert south_chk.measured == "No south-side data"
