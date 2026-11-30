@@ -1004,3 +1004,223 @@ async def test_gemini_cfi_debrief_injects_mission_evaluation_mock_and_http() -> 
     assert len(debrief_parts) == 1
     assert "mission" in debrief_parts[0]["text"].lower()
 
+
+
+def test_api_missions_endpoints_auth_isolation_and_armed_auto_grading(tmp_path) -> None:
+    import json
+    from fastapi.testclient import TestClient
+    from app.config import Settings
+    from app.main import create_app
+
+    settings = Settings(
+        _env_file=None,
+        device_token="secret-tok",
+        gemini_api_key="",
+        github_token="",
+        data_dir=tmp_path,
+        allow_mock_ai=True,
+    )
+    client = TestClient(create_app(settings))
+    headers = {"Authorization": "Bearer secret-tok"}
+    sb_headers = {**headers, "X-Profile-Id": "sandbox"}
+
+    # 1. 401 auth checks on all 5 new endpoints
+    assert client.get("/api/v1/missions").status_code == 401
+    assert client.get("/api/v1/missions/active").status_code == 401
+    assert client.post("/api/v1/missions/select", json={"mission_id": "hover_box"}).status_code == 401
+    assert client.post("/api/v1/flights/some-id/evaluate").status_code == 401
+    assert client.get("/api/v1/flights/some-id/evaluation").status_code == 401
+
+    # 2. Initial catalog, active mission, and health active_mission_id (auto mode)
+    cat0 = client.get("/api/v1/missions", headers=headers)
+    assert cat0.status_code == 200
+    cat0_body = cat0.json()
+    assert cat0_body["profile_id"] == "alice"
+    assert cat0_body["active_rwy"] in ("05", "23")
+    assert cat0_body["circuit_dir"] == ("LH" if cat0_body["active_rwy"] == "05" else "RH")
+    assert cat0_body["armed_mission_id"] is None
+    assert cat0_body["rwy_override"] == "auto"
+    assert len(cat0_body["missions"]) == 7
+    rec_id = cat0_body["recommended_mission_id"]
+    assert rec_id in MISSION_IDS
+    assert sum(1 for m in cat0_body["missions"] if m["is_recommended"]) == 1
+    assert all(not m["is_armed"] for m in cat0_body["missions"])
+
+    act0 = client.get("/api/v1/missions/active", headers=headers)
+    assert act0.status_code == 200
+    act0_body = act0.json()
+    assert act0_body["profile_id"] == "alice"
+    assert act0_body["selection_mode"] == "auto"
+    assert act0_body["mission"]["id"] == rec_id
+    assert act0_body["last_evaluation"] is None
+
+    h0 = client.get("/api/v1/health", headers=headers)
+    assert h0.status_code == 200
+    assert h0.json()["active_mission_id"] == rec_id
+
+    # 3. Select / arm ehle_circuit_3tng on alice, verify sandbox isolation & 404 on unknown ID
+    bad_sel = client.post("/api/v1/missions/select", json={"mission_id": "unknown_mission"}, headers=headers)
+    assert bad_sel.status_code == 404
+
+    sel = client.post(
+        "/api/v1/missions/select",
+        json={"mission_id": "ehle_circuit_3tng", "rwy_override": "23"},
+        headers=headers,
+    )
+    assert sel.status_code == 200
+    sel_body = sel.json()
+    assert sel_body["ok"] is True
+    assert sel_body["profile_id"] == "alice"
+    assert sel_body["selection_mode"] == "manual"
+    assert sel_body["armed_mission_id"] == "ehle_circuit_3tng"
+    assert sel_body["rwy_override"] == "23"
+    assert sel_body["mission"]["id"] == "ehle_circuit_3tng"
+    assert sel_body["mission"]["rwy"] == "23"
+    assert sel_body["mission"]["circuit_dir"] == "RH"
+
+    assert client.get("/api/v1/health", headers=headers).json()["active_mission_id"] == "ehle_circuit_3tng"
+
+    # Sandbox remains isolated in auto mode
+    sb_cat = client.get("/api/v1/missions", headers=sb_headers).json()
+    assert sb_cat["profile_id"] == "sandbox"
+    assert sb_cat["armed_mission_id"] is None
+    sb_act = client.get("/api/v1/missions/active", headers=sb_headers).json()
+    assert sb_act["selection_mode"] == "auto"
+
+    # 4. Ingest flight debrief while ehle_circuit_3tng is armed -> auto-grades, persists & merges weak spots
+    ckt_brief = build_mission_brief("ehle_circuit_3tng", rwy="23")
+    track, tds = _build_circuit_track(ckt_brief, laps=2)
+    debrief = _make_debrief(
+        session_id="20261130-140000-armed1",
+        started_at_utc="2026-11-30T14:00:00+00:00",
+        overall_score=86,
+        ehle={
+            "near_ehle": True,
+            "min_distance_nm": 0.1,
+            "inferred_rwy": "23",
+            "south_side_pct": 52.0,
+            "max_agl_ft": 520.0,
+        },
+        track_enu_m=track,
+        touchdowns=tds,
+        detected_weak_spots=["Telemetry custom spot"],
+    )
+    ing = client.post("/api/v1/flights/debrief", json=debrief.model_dump(), headers=headers)
+    assert ing.status_code == 200
+    ing_body = ing.json()
+    assert ing_body["ok"] is True
+    assert ing_body["session_id"] == "20261130-140000-armed1"
+    assert ing_body["profile_id"] == "alice"
+    assert ing_body["overall_score"] == 86
+    assert ing_body["total_flights"] == 1
+    assert "mission_evaluation" in ing_body
+    me = ing_body["mission_evaluation"]
+    assert me["mission_id"] == "ehle_circuit_3tng"
+    assert me["mission_title"] == ckt_brief.title
+    assert me["verdict"] == "NEEDS WORK"
+    assert isinstance(me["score"], int)
+    assert me["total_checks"] >= 4
+    assert me["passed_checks"] < me["total_checks"]
+    assert ing_body["weak_spots_added"] >= 2
+
+    # Persisted evaluation accessible via GET /api/v1/flights/{id}/evaluation
+    ev_resp = client.get("/api/v1/flights/20261130-140000-armed1/evaluation", headers=headers)
+    assert ev_resp.status_code == 200
+    ev_body = ev_resp.json()
+    assert ev_body["mission_id"] == "ehle_circuit_3tng"
+    assert ev_body["verdict"] == "NEEDS WORK"
+    assert ev_body["failed_weak_spots"]
+
+    # Weak spots merged into alice/progress_log.json (and not sandbox)
+    alice_prog = json.loads((tmp_path / "profiles" / "alice" / "progress_log.json").read_text(encoding="utf-8"))
+    assert "Telemetry custom spot" in alice_prog["weak_spots_to_drill"]
+    for ws in ev_body["failed_weak_spots"]:
+        assert ws in alice_prog["weak_spots_to_drill"]
+    sb_prog = json.loads((tmp_path / "profiles" / "sandbox" / "progress_log.json").read_text(encoding="utf-8"))
+    assert sb_prog["weak_spots_to_drill"] == []
+
+    # GET /api/v1/flights summary enriched with mission fields
+    flts = client.get("/api/v1/flights", headers=headers).json()
+    assert len(flts["flights"]) == 1
+    assert flts["flights"][0]["mission_id"] == "ehle_circuit_3tng"
+    assert flts["flights"][0]["mission_verdict"] == "NEEDS WORK"
+    assert flts["flights"][0]["mission_score"] == ev_body["score"]
+
+    # Catalog & active mission reflect attempt_count and last_evaluation
+    cat1 = client.get("/api/v1/missions", headers=headers).json()
+    ckt_item = next(m for m in cat1["missions"] if m["mission"]["id"] == "ehle_circuit_3tng")
+    assert ckt_item["is_armed"] is True
+    assert ckt_item["attempt_count"] == 1
+    assert ckt_item["last_verdict"] == "NEEDS WORK"
+    assert ckt_item["last_score"] == ev_body["score"]
+    act1 = client.get("/api/v1/missions/active", headers=headers).json()
+    assert act1["last_evaluation"]["session_id"] == "20261130-140000-armed1"
+
+    # 5. Voice debrief mode includes mission title & verdict/score in transcript_summary
+    ptt = client.post(
+        "/api/v1/voice/ptt?mode=debrief&session_id=20261130-140000-armed1",
+        content=b"",
+        headers=headers,
+    )
+    assert ptt.status_code == 200
+    summary_txt = ptt.json()["transcript_summary"]
+    assert ckt_brief.title in summary_txt
+    assert "NEEDS WORK" in summary_txt
+    assert f"{ev_body['score']}/100" in summary_txt
+
+    # 6. Manual re-grading POST /api/v1/flights/{id}/evaluate?mission_id=hover_box + error paths
+    re_ev = client.post(
+        "/api/v1/flights/20261130-140000-armed1/evaluate?mission_id=hover_box",
+        headers=headers,
+    )
+    assert re_ev.status_code == 200
+    re_ev_body = re_ev.json()
+    assert re_ev_body["mission_id"] == "hover_box"
+    assert re_ev_body["session_id"] == "20261130-140000-armed1"
+
+    saved_re_ev = client.get("/api/v1/flights/20261130-140000-armed1/evaluation", headers=headers)
+    assert saved_re_ev.status_code == 200
+    assert saved_re_ev.json()["mission_id"] == "hover_box"
+
+    # Error cases: invalid ID (400), missing flight/eval (404), unknown mission (404)
+    assert client.post("/api/v1/flights/.hidden/evaluate", headers=headers).status_code == 400
+    assert client.get("/api/v1/flights/.hidden/evaluation", headers=headers).status_code == 400
+    assert client.post("/api/v1/flights/missing-flight/evaluate", headers=headers).status_code == 404
+    assert client.get("/api/v1/flights/missing-flight/evaluation", headers=headers).status_code == 404
+    assert (
+        client.post(
+            "/api/v1/flights/20261130-140000-armed1/evaluate?mission_id=unknown_mission",
+            headers=headers,
+        ).status_code
+        == 404
+    )
+
+    # 7. Reset back to "auto" mode and verify disarmed debrief stays v1.0 backwards-compatible
+    auto_sel = client.post(
+        "/api/v1/missions/select",
+        json={"mission_id": "auto", "rwy_override": "auto"},
+        headers=headers,
+    )
+    assert auto_sel.status_code == 200
+    auto_body = auto_sel.json()
+    assert auto_body["selection_mode"] == "auto"
+    assert auto_body["armed_mission_id"] is None
+    assert auto_body["rwy_override"] == "auto"
+
+    debrief2 = _make_debrief(
+        session_id="20261130-150000-disarmed2",
+        started_at_utc="2026-11-30T15:00:00+00:00",
+        overall_score=92,
+        detected_weak_spots=[],
+    )
+    ing2 = client.post("/api/v1/flights/debrief", json=debrief2.model_dump(), headers=headers)
+    assert ing2.status_code == 200
+    assert set(ing2.json().keys()) == {
+        "ok",
+        "session_id",
+        "profile_id",
+        "overall_score",
+        "weak_spots_added",
+        "synced_github",
+        "total_flights",
+    }

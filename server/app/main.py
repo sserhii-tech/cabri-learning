@@ -3,6 +3,7 @@ import io
 import struct
 import uuid
 from pathlib import Path
+from typing import Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response
@@ -11,10 +12,18 @@ from app.config import Settings, get_settings
 from app.ehle_weather import EhleWeatherService
 from app.gemini_service import GeminiCoachService
 from app.github_sync import GithubSyncService
+from app.mission_grader import evaluate_mission
+from app.mission_store import MissionStore
+from app.missions import MISSION_IDS, build_mission_brief, list_mission_briefs, recommend_mission_id
 from app.models import (
     LessonCompleteRequest,
     LessonData,
     LessonPrepareRequest,
+    MissionBrief,
+    MissionCatalogItem,
+    MissionEvaluation,
+    MissionSelectRequest,
+    MissionState,
     MsfsFlightDebrief,
     Orientation,
     PixelFormat,
@@ -26,6 +35,7 @@ from app.models import (
     QuizGenerateRequest,
     QuizHistoryItem,
     QuizSubmitRequest,
+    SESSION_ID_RE,
 )
 from app.msfs_store import MsfsFlightStore
 from app.offline_packer import OfflinePacker
@@ -114,6 +124,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def _msfs_for(prof: ProfileConfig) -> MsfsFlightStore:
         return MsfsFlightStore(profile_store.profile_dir(prof.id))
 
+    def _missions_for(prof: ProfileConfig) -> MissionStore:
+        return MissionStore(profile_store.profile_dir(prof.id))
+
+    def _resolve_mission_rwy(
+        wx,
+        rwy_override: str = "auto",
+        rwy_hint: str | None = None,
+    ) -> Literal["05", "23"]:
+        if rwy_override in ("05", "23"):
+            return rwy_override
+        if rwy_hint in ("05", "23"):
+            return rwy_hint
+        return "05" if wx.active_rwy == "05" else "23"
+
+    def _resolve_active_mission(
+        prof: ProfileConfig,
+        progress: ProgressLog,
+        wx,
+        rwy_hint: str | None = None,
+    ) -> tuple[MissionBrief, MissionState, str, bool]:
+        mstate = _missions_for(prof).load()
+        rec_id = recommend_mission_id(progress)
+        is_manual = bool(mstate.armed_mission_id and mstate.armed_mission_id in MISSION_IDS)
+        active_id = mstate.armed_mission_id if is_manual else rec_id
+        rwy = _resolve_mission_rwy(wx, mstate.rwy_override, rwy_hint=rwy_hint)
+        return build_mission_brief(active_id, rwy), mstate, rec_id, is_manual
+
     async def _get_context(prof: ProfileConfig) -> tuple[ProgressLog, str]:
         default_prog, instructions = await upstream.get_instructions_and_default()
         fallback = default_prog if prof.sync_github else ProgressLog(completed_days=[], next_day=1)
@@ -150,6 +187,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         man = _packer_for(prof).get_manifest()
         flight_store = _msfs_for(prof)
         latest_flight = flight_store.get_latest()
+        mstate = _missions_for(prof).load()
+        active_mission_id = (
+            mstate.armed_mission_id
+            if mstate.armed_mission_id and mstate.armed_mission_id in MISSION_IDS
+            else recommend_mission_id(progress)
+        )
         return {
             "ok": True,
             "active_profile_id": prof.id,
@@ -160,6 +203,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "offline_bundle_version": man.version if man else None,
             "msfs_flight_count": flight_store.count(),
             "latest_msfs_score": latest_flight.overall_score if latest_flight else None,
+            "active_mission_id": active_mission_id,
         }
 
     @app.get("/api/v1/profiles", dependencies=[Depends(require_token)])
@@ -211,7 +255,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not req.force_refresh and cached and cached.day == progress.next_day:
             return {"day": cached.day, "title": cached.title, "pages": len(cached.pages), "cached": True}
         latest_flight = _msfs_for(prof).get_latest()
-        lesson = await gemini.generate_lesson(progress, instructions, latest_flight=latest_flight)
+        mission_eval = _missions_for(prof).get_evaluation(latest_flight.session_id) if latest_flight else None
+        lesson = await gemini.generate_lesson(
+            progress, instructions, latest_flight=latest_flight, mission_eval=mission_eval
+        )
         state["lessons"][prof.id] = lesson
         return {"day": lesson.day, "title": lesson.title, "pages": len(lesson.pages), "cached": False}
 
@@ -232,7 +279,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def quiz_generate(req: QuizGenerateRequest, prof: ProfileConfig = Depends(resolve_profile)):
         progress, instructions = await _get_context(prof)
         latest_flight = _msfs_for(prof).get_latest()
-        quiz = await gemini.generate_quiz(progress, instructions, count=req.count, latest_flight=latest_flight)
+        mission_eval = _missions_for(prof).get_evaluation(latest_flight.session_id) if latest_flight else None
+        quiz = await gemini.generate_quiz(
+            progress, instructions, count=req.count, latest_flight=latest_flight, mission_eval=mission_eval
+        )
         quiz_id = uuid.uuid4().hex[:10]
         state["quizzes"][quiz_id] = quiz
         return {
@@ -269,6 +319,75 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         merged, synced = await _github_for(prof).push_progress(updated)
         return {"ok": True, "synced_github": synced, "weak_spots_count": len(merged.weak_spots_to_drill)}
 
+    @app.get("/api/v1/missions", dependencies=[Depends(require_token)])
+    async def list_missions(prof: ProfileConfig = Depends(resolve_profile)):
+        progress, _ = await _get_context(prof)
+        wx = await weather_svc.get_weather()
+        mstore = _missions_for(prof)
+        mstate = mstore.load()
+        rec_id = recommend_mission_id(progress)
+        rwy = _resolve_mission_rwy(wx, mstate.rwy_override)
+        circuit_dir = "LH" if rwy == "05" else "RH"
+        items: list[MissionCatalogItem] = []
+        for brief in list_mission_briefs(rwy):
+            last_ev, attempts = mstore.latest_for_mission(brief.id)
+            items.append(
+                MissionCatalogItem(
+                    mission=brief,
+                    is_armed=(mstate.armed_mission_id == brief.id),
+                    is_recommended=(rec_id == brief.id),
+                    last_verdict=(last_ev.verdict if last_ev else None),
+                    last_score=(last_ev.score if last_ev else None),
+                    attempt_count=attempts,
+                )
+            )
+        return {
+            "profile_id": prof.id,
+            "active_rwy": rwy,
+            "circuit_dir": circuit_dir,
+            "recommended_mission_id": rec_id,
+            "armed_mission_id": mstate.armed_mission_id,
+            "rwy_override": mstate.rwy_override,
+            "missions": [i.model_dump() for i in items],
+        }
+
+    @app.get("/api/v1/missions/active", dependencies=[Depends(require_token)])
+    async def get_active_mission(prof: ProfileConfig = Depends(resolve_profile)):
+        progress, _ = await _get_context(prof)
+        wx = await weather_svc.get_weather()
+        mission, _mstate, _rec_id, is_manual = _resolve_active_mission(prof, progress, wx)
+        last_eval, _ = _missions_for(prof).latest_for_mission(mission.id)
+        return {
+            "profile_id": prof.id,
+            "active_rwy": mission.rwy,
+            "circuit_dir": mission.circuit_dir,
+            "selection_mode": ("manual" if is_manual else "auto"),
+            "mission": mission.model_dump(),
+            "last_evaluation": (last_eval.model_dump() if last_eval else None),
+        }
+
+    @app.post("/api/v1/missions/select", dependencies=[Depends(require_token)])
+    async def select_mission(req: MissionSelectRequest, prof: ProfileConfig = Depends(resolve_profile)):
+        mstore = _missions_for(prof)
+        req_id = req.mission_id.strip()
+        if req_id.lower() == "auto":
+            mstore.set_armed(None, rwy_override=req.rwy_override)
+        else:
+            if req_id not in MISSION_IDS:
+                raise HTTPException(status_code=404, detail=f"Unknown mission_id: {req.mission_id}")
+            mstore.set_armed(req_id, rwy_override=req.rwy_override)
+        progress, _ = await _get_context(prof)
+        wx = await weather_svc.get_weather()
+        mission, mstate, _rec_id, is_manual = _resolve_active_mission(prof, progress, wx)
+        return {
+            "ok": True,
+            "profile_id": prof.id,
+            "selection_mode": ("manual" if is_manual else "auto"),
+            "armed_mission_id": mstate.armed_mission_id,
+            "rwy_override": mstate.rwy_override,
+            "mission": mission.model_dump(),
+        }
+
     @app.post("/api/v1/flights/debrief", dependencies=[Depends(require_token)])
     async def ingest_flight_debrief(
         debrief: MsfsFlightDebrief,
@@ -278,10 +397,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store = _msfs_for(prof)
         saved = store.save(debrief)
 
+        mstore = _missions_for(prof)
+        mstate = mstore.load()
+        mission_eval: MissionEvaluation | None = None
+        raw_weak_spots = list(saved.detected_weak_spots)
+        if mstate.armed_mission_id and mstate.armed_mission_id in MISSION_IDS:
+            wx = await weather_svc.get_weather()
+            rwy = _resolve_mission_rwy(wx, mstate.rwy_override, rwy_hint=saved.ehle.inferred_rwy)
+            brief = build_mission_brief(mstate.armed_mission_id, rwy)
+            mission_eval = evaluate_mission(saved, brief)
+            valid_session_ids = {s.session_id for s in store.list_summaries(limit=50)}
+            mstore.save_evaluation(saved.session_id, mission_eval, valid_session_ids=valid_session_ids)
+            raw_weak_spots.extend(mission_eval.failed_weak_spots)
+
         weak_spots_added = 0
         synced_github = False
         if merge_weak_spots:
-            normalized = _normalize_weak_spots(saved.detected_weak_spots)
+            normalized = _normalize_weak_spots(raw_weak_spots)
             if normalized:
                 progress, _ = await _get_context(prof)
                 existing_keys = {" ".join(s.split()).lower() for s in progress.weak_spots_to_drill if s.strip()}
@@ -293,7 +425,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     )
                     _, synced_github = await _github_for(prof).push_progress(updated)
 
-        return {
+        response: dict = {
             "ok": True,
             "session_id": saved.session_id,
             "profile_id": prof.id,
@@ -302,6 +434,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "synced_github": synced_github,
             "total_flights": store.count(),
         }
+        if mission_eval is not None:
+            response["mission_evaluation"] = {
+                "mission_id": mission_eval.mission_id,
+                "mission_title": mission_eval.mission_title,
+                "verdict": mission_eval.verdict,
+                "score": mission_eval.score,
+                "passed_checks": sum(1 for c in mission_eval.checks if c.status == "pass"),
+                "total_checks": len(mission_eval.checks),
+            }
+        return response
 
     @app.get("/api/v1/flights", dependencies=[Depends(require_token)])
     async def list_flights(
@@ -309,9 +451,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         prof: ProfileConfig = Depends(resolve_profile),
     ):
         summaries = _msfs_for(prof).list_summaries(limit=limit)
+        evals = _missions_for(prof).load().evaluations
+        enriched = []
+        for s in summaries:
+            ev = evals.get(s.session_id)
+            if ev is not None:
+                s = s.model_copy(
+                    update={
+                        "mission_id": ev.mission_id,
+                        "mission_verdict": ev.verdict,
+                        "mission_score": ev.score,
+                    }
+                )
+            enriched.append(s)
         return {
             "profile_id": prof.id,
-            "flights": [s.model_dump() for s in summaries],
+            "flights": [s.model_dump() for s in enriched],
         }
 
     @app.get("/api/v1/flights/latest", dependencies=[Depends(require_token)])
@@ -330,6 +485,49 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if flight is None:
             raise HTTPException(status_code=404, detail=f"Flight not found: {session_id}")
         return flight
+
+    @app.post("/api/v1/flights/{session_id}/evaluate", dependencies=[Depends(require_token)])
+    async def evaluate_flight_mission(
+        session_id: str,
+        mission_id: str | None = Query(default=None),
+        prof: ProfileConfig = Depends(resolve_profile),
+    ):
+        store = _msfs_for(prof)
+        try:
+            flight = store.get_by_id(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if flight is None:
+            raise HTTPException(status_code=404, detail=f"Flight not found: {session_id}")
+
+        mstore = _missions_for(prof)
+        mstate = mstore.load()
+        if mission_id is not None:
+            target_mission_id = mission_id.strip()
+            if target_mission_id not in MISSION_IDS:
+                raise HTTPException(status_code=404, detail=f"Unknown mission_id: {mission_id}")
+        elif mstate.armed_mission_id and mstate.armed_mission_id in MISSION_IDS:
+            target_mission_id = mstate.armed_mission_id
+        else:
+            progress, _ = await _get_context(prof)
+            target_mission_id = recommend_mission_id(progress)
+
+        wx = await weather_svc.get_weather()
+        rwy = _resolve_mission_rwy(wx, mstate.rwy_override, rwy_hint=flight.ehle.inferred_rwy)
+        brief = build_mission_brief(target_mission_id, rwy)
+        ev = evaluate_mission(flight, brief)
+        valid_session_ids = {s.session_id for s in store.list_summaries(limit=50)}
+        mstore.save_evaluation(flight.session_id, ev, valid_session_ids=valid_session_ids)
+        return ev
+
+    @app.get("/api/v1/flights/{session_id}/evaluation", dependencies=[Depends(require_token)])
+    async def get_flight_evaluation(session_id: str, prof: ProfileConfig = Depends(resolve_profile)):
+        if not SESSION_ID_RE.fullmatch(session_id):
+            raise HTTPException(status_code=400, detail=f"Invalid session_id: {session_id!r}")
+        ev = _missions_for(prof).get_evaluation(session_id)
+        if ev is None:
+            raise HTTPException(status_code=404, detail=f"Mission evaluation not found: {session_id}")
+        return ev
 
     def _wav_duration_seconds(data: bytes) -> float | None:
         if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
@@ -371,8 +569,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else:
             selected_flight = store.get_latest()
 
+        mission_eval = (
+            _missions_for(prof).get_evaluation(selected_flight.session_id) if selected_flight else None
+        )
         reply_text, pages = await gemini.answer_voice_ptt(
-            wav_bytes, mode, progress, instructions, latest_flight=selected_flight
+            wav_bytes,
+            mode,
+            progress,
+            instructions,
+            latest_flight=selected_flight,
+            mission_eval=mission_eval,
         )
         pcm = await gemini.synthesize_pcm16(reply_text)
         reply_id = uuid.uuid4().hex[:10]
@@ -486,7 +692,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             lesson: LessonData | None = state["lessons"].get(prof.id)
             if lesson is None or lesson.day != progress.next_day:
                 latest_flight = _msfs_for(prof).get_latest()
-                lesson = await gemini.generate_lesson(progress, instructions, latest_flight=latest_flight)
+                mission_eval = (
+                    _missions_for(prof).get_evaluation(latest_flight.session_id) if latest_flight else None
+                )
+                lesson = await gemini.generate_lesson(
+                    progress, instructions, latest_flight=latest_flight, mission_eval=mission_eval
+                )
                 state["lessons"][prof.id] = lesson
             return renderer.render_lesson_page(lesson, page, orientation), orientation, "1bit", len(lesson.pages), ""
         if screen_id == "quiz_q":
@@ -614,12 +825,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             progress, instructions = await _get_context(prof)
             wx = await weather_svc.get_weather()
             latest_flight = _msfs_for(prof).get_latest()
+            mission_eval = (
+                _missions_for(prof).get_evaluation(latest_flight.session_id) if latest_flight else None
+            )
             lesson: LessonData | None = state["lessons"].get(prof.id)
             if lesson is None or lesson.day != progress.next_day:
-                lesson = await gemini.generate_lesson(progress, instructions, latest_flight=latest_flight)
+                lesson = await gemini.generate_lesson(
+                    progress, instructions, latest_flight=latest_flight, mission_eval=mission_eval
+                )
                 state["lessons"][prof.id] = lesson
-            q1 = await gemini.generate_quiz(progress, instructions, count=10, latest_flight=latest_flight)
-            q2 = await gemini.generate_quiz(progress, instructions, count=10, latest_flight=latest_flight)
+            q1 = await gemini.generate_quiz(
+                progress, instructions, count=10, latest_flight=latest_flight, mission_eval=mission_eval
+            )
+            q2 = await gemini.generate_quiz(
+                progress, instructions, count=10, latest_flight=latest_flight, mission_eval=mission_eval
+            )
             man = packer.build_bundle(progress, wx, lesson, [q1, q2])
         return man
 
