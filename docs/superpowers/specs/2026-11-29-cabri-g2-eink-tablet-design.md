@@ -70,15 +70,15 @@ Locked to the confirmed **TinyTronics NL** order (+ flat LiPo battery sourced se
 | :--- | :--- | :--- | :---: | :--- |
 | Display | 7.5" B&W E-Paper HAT | Waveshare 7.5" E-Ink E-Paper Display (`WS-13504`, SKU `002722`) | 1 (1) | 800×480 B&W V2 with Driver HAT + cable included. Set HAT resistor switch to `0.47`. |
 | MCU | ESP32-S3 Dev Board | DFRobot **FireBeetle 2 ESP32-S3-U** (`DFR0975-U`, SKU `005099`) | 1 (2) | **16 MB Flash / 8 MB OPI PSRAM**, `ETA6003` LiPo charger + JST PH 2.0, external 2.4 GHz u.FL antenna included. Leave OV2640 camera unplugged. |
-| Battery | Flat LiPo Pack | **Akyga `LP503759`** 3.7 V **1350 mAh** flat pouch LiPo (5.0 × 37 × 59 mm, built-in PCM — Conrad.nl `3385852`) | 1 (2) | Use **1 cell** (keep 2nd as spare — do not parallel unmatched cells). Ships with red **JST-BEC (2.54 mm)** plug; adapt to JST-PH 2.0 or solder via slide power switch to FireBeetle BAT pads (**verify `+`/`-` polarity!**). |
-| Mic | Digital PDM Mic | **M5Stack PDM Unit (`SPM1423` / `U089`)**, SKU `002997` | 1 (2) | 2-wire digital PDM (`CLK` + `DAT`, powered from `3V3`). Uses ESP32-S3 native I2S0 PDM RX mode. |
-| Amp | I2S Class-D Amp | DFRobot **`MAX98357` I2S Amplifier Module 2.5 W**, SKU `004604` | 1 (2) | Powered from FireBeetle `VCC` (3.7–5 V); `<1 µA` sleep via `SD` pin. |
+| Battery | Flat LiPo Pack | **`505573`** 3.7 V **2500 mAh** (9.25 Wh) flat pouch LiPo (`75 × 55 × 5.5 mm`, built-in PCM + JST-PH 2.0) | 1 | Verify red/black JST-PH polarity against FireBeetle V1.2 back `Li-ion +/-` silkscreen before plugging in. |
+| Mic | Digital I2S MEMS Mic | **Adafruit `ICS-43434` I2S MEMS Breakout** (PID `6049`, `13 × 17 mm`, bottom-port) | 1 | 3-wire digital I2S (`SD/SCK/WS` on `GPIO 16/18/38`, `SEL=GND`, `3V3` only). Mount **back face** against front bezel acoustic pinhole. |
+| Amp | I2S Class-D Amp | DFRobot **`DFR0954` (`MAX98357A`) I2S Amplifier Module** (`18 × 18 mm`) | 1 | Powered from FireBeetle `VCC` (3.7–5 V); `<1 µA` sleep via `SD` pin. |
 | Speaker | Slim Speaker | **Speaker 8 Ω 1 W 40 mm**, SKU `007512` | 1 (2) | ~5 mm thin round speaker; mount behind rear/side acoustic slots. |
 | PTT Switch | Illuminated I2C Button | DFRobot **Gravity RGB LED Push Button Module — I2C (`DFR0991`)**, SKU `005113` | 1 (2) | Shares I2C bus (no extra GPIO). Color status: dim green = ready, red = recording, pulsing cyan = Gemini thinking, off = sleep. |
 | Softkeys | Tactile Switches | **Tactile Pushbutton Momentary 4-pin 6×6×5 mm (`TACT`)**, SKU `000140` | 5 (10) | `S1/A`, `S2/B`, `S3/C`, `S4/D`, `HOME/BACK` mounted on bezel perfboard with 3D-printed keycaps. |
 | Expander | I2C GPIO Expander | **`PCF8574` I2C IO Expander**, SKU `001084` | 1 (1) | Reads the 5 tactile switches over I2C + `INT` pin for `<0.5 s` deep-sleep wake. |
 | Encoder | Rotary Encoder | DFRobot **Fermion `EC11` Rotary Encoder Module**, SKU `006241` | 1 (3) | Scroll pages, menus, volume; push to select / wake from deep sleep. |
-| Prototyping | Perfboard & Misc | Experiment PCB 5×7 cm (SKU `000670`, 10×), `2× 1 MΩ` resistors + `1× 100 nF` cap, mini SPDT slide power switch, M2.5 screws + brass heat-set inserts, 1 mm EVA foam strip, magnetic USB-C cable | 1 set | Slide switch provides hard flight-bag cutoff; magnetic USB-C enables snap-in dock charging. |
+| Prototyping | Hardware & I/O | Panel-mount USB-C breakout (`11 × 14 mm` PCB, `20 × 7 mm` faceplate), `70 × 50 mm` perfboards, `2× 1 MΩ` resistors + `1× 100 nF` cap, M2 & M3 screws + brass heat-set inserts, 1–2 mm EVA foam pad | 1 set | Deep sleep (`<200 µA`) provides 1+ month standby without a slide switch; recessed rear pinhole accesses FireBeetle `RST`. |
 
 ---
 
@@ -103,8 +103,9 @@ All **20 used pins** avoid boot strapping pins (`GPIO 0, 3, 45, 46, 47`), intern
 | | `PWR` | `GPIO 14` | Output (`HIGH` active, `LOW` cuts HAT power in sleep — Rev 2.3+ HAT) |
 | | `MOSI` (`DIN`) | `GPIO 15` | SPI MOSI |
 | | `CLK` | `GPIO 17` | SPI SCK |
-| **`SPM1423` PDM Mic (I2S0 PDM RX)** | `DAT` | `GPIO 16` | Grove White wire (powered from `3V3`, NOT `5V`) |
-| | `CLK` | `GPIO 18` | Grove Yellow wire |
+| **`ICS-43434` I2S Mic (I2S0 STD RX)** | `SD` (`DOUT`) | `GPIO 16` | Powered from `3V3` (NOT `5V`), `SEL/L-R` tied to `GND` |
+| | `SCK` (`BCLK`) | `GPIO 18` | I2S bit clock |
+| | `WS` (`LRCLK`) | `GPIO 38` (`D3`) | I2S word select (free non-strapping pin on FireBeetle V1.2) |
 | **`MAX98357A` I2S Amp (I2S1 TX)** | `DIN` | `GPIO 9` | Data out |
 | | `SD_MODE` | `GPIO 21` | Output (`HIGH` active, `LOW` `<1 µA` shutdown; mirrors onboard LED for debug) |
 | | `BCLK` | `GPIO 43` | Bit clock (free because logging uses USB-CDC) |
@@ -134,7 +135,7 @@ All **20 used pins** avoid boot strapping pins (`GPIO 0, 3, 45, 46, 47`), intern
 
 ### Dimensions & Dual-Orientation Ergonomics
 - **Panel Envelope:** `170.2 × 111.2 × 1.2 mm` (active area `163.2 × 97.9 mm`).
-- **Target Tablet Size:** **`212 × 126 × 15 mm`** (6 mm side/top margins, 30 mm control bezel along one short edge).
+- **Target Tablet Size:** **`218 × 128 × 18 mm`** (fits flat on **Ultimaker S3 `230 × 190 mm`** build plate; screw-free front face clamped by 6× rear M3 screws into brass heat-set inserts; CAD & STLs in `enclosure/`).
 - **Orientation Mechanics:**
   - **Portrait (`480×800`):** Control bezel at **bottom** (`S1–S4` horizontal directly below on-screen `A/B/C/D` softkey boxes; `PTT`, `HOME`, `EC11` below them).
   - **Landscape (`800×480`, rotated 90° CCW):** Control bezel becomes **right-hand avionics column** (`S1–S4` stacked vertically alongside on-screen softkey boxes like a Cabri EPM / G1000; `EC11` & `PTT` under right thumb).
