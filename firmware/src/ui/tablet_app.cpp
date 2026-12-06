@@ -304,11 +304,11 @@ void TabletApp::handleEvent(const InputEvent& ev) {
           audio_.playChime(ChimeKind::TICK);
           renderCurrentScreen(false);
         }
-      } else if (ev.type == InputEventType::SOFTKEY_3 || ev.type == InputEventType::ENC_PRESS) {
-        completeLesson();
-      } else if (ev.type == InputEventType::SOFTKEY_4) {
+      } else if (ev.type == InputEventType::SOFTKEY_3) {
         audio_.playChime(ChimeKind::SELECT);
-        navigateTo(AppScreen::HOME);
+        startQuiz();
+      } else if (ev.type == InputEventType::SOFTKEY_4 || ev.type == InputEventType::ENC_PRESS) {
+        completeLesson();
       }
       break;
     }
@@ -338,8 +338,8 @@ void TabletApp::handleEvent(const InputEvent& ev) {
     }
 
     case AppScreen::QUIZ_E: {
-      if (ev.type == InputEventType::SOFTKEY_1 || ev.type == InputEventType::SOFTKEY_2 ||
-          ev.type == InputEventType::ENC_CW || ev.type == InputEventType::ENC_PRESS) {
+      if (ev.type == InputEventType::SOFTKEY_1 || ev.type == InputEventType::ENC_CW ||
+          ev.type == InputEventType::ENC_PRESS) {
         audio_.playChime(ChimeKind::SELECT);
         if (quizIndex_ + 1 < static_cast<int>(quizQuestions_.size())) {
           ++quizIndex_;
@@ -348,8 +348,17 @@ void TabletApp::handleEvent(const InputEvent& ev) {
         } else {
           finishQuizAndSubmit();
         }
-      } else if (ev.type == InputEventType::SOFTKEY_3) {
+      } else if (ev.type == InputEventType::SOFTKEY_2) {
         playQuizExplanationAudio();
+      } else if (ev.type == InputEventType::SOFTKEY_3) {
+        if (quizIndex_ < static_cast<int>(quizQuestions_.size())) {
+          const String& c = quizQuestions_[quizIndex_].conceptName;
+          if (!c.isEmpty()) {
+            quizMissed_.push_back(c);
+            audio_.playChime(ChimeKind::SELECT);
+            display_.drawToast("Flagged as Weak Spot!");
+          }
+        }
       } else if (ev.type == InputEventType::SOFTKEY_4) {
         audio_.playChime(ChimeKind::SELECT);
         navigateTo(AppScreen::HOME);

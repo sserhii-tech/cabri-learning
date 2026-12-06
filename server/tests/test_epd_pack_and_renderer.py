@@ -130,3 +130,59 @@ def test_cabri_limits_dividers_survive_1bit_and_ehle_atis_portrait_packs_cleanly
     assert right_margin_dark == 0
     raw_atis = renderer.encode(atis_portrait, "portrait", "1bit")
     assert len(raw_atis) == FRAME_BYTES_1BIT == 48000
+
+
+def test_long_quiz_question_and_explanation_never_truncate_words(monkeypatch):
+    from PIL import ImageDraw
+
+    renderer = EinkRenderer()
+    long_q = QuizQuestion(
+        id=8,
+        stem=(
+            "When transitioning from a stabilized 3 ft hover to a vertical set-down, "
+            "what prevents a hard (>200 fpm) or drifting (>2 kt) touchdown?"
+        ),
+        options={
+            "A": "Lower the collective steadily to the floor as soon as you decide to land, without pausing for skid contact or adjusting pedal.",
+            "B": "Stabilize motionless over the spot at 2-3 ft, keep eyes well ahead on outside visual references, and ease collective down smoothly while compensating yaw with left pedal.",
+            "C": "Look straight down at the skid tip beside your door and chop throttle slightly to drop straight onto the tarmac.",
+            "D": "Apply left cyclic just before touchdown so both skids hit simultaneously at high speed without any right-skid-low attitude.",
+        },
+        correct="B",
+        explanation=(
+            "In the Cabri G2, keeping eyes well ahead on outside references prevents spatial drift while lowering "
+            "collective smoothly. Because the main rotor turns clockwise from above, lowering collective reduces torque "
+            "so slight left pedal is needed to keep the nose straight until both skids are firmly on the ground."
+        ),
+        concept="Stabilized 3 ft hover to vertical set-down & collective-pedal coupling",
+    )
+    quiz = QuizData(topic="Day 1 Fundamentals, EHLE", questions=[long_q])
+
+    orig_text = ImageDraw.ImageDraw.text
+    for orient in ("portrait", "landscape"):
+        drawn_q: list[str] = []
+        drawn_e: list[str] = []
+
+        def _capture_q(self, xy, text, *args, **kwargs):
+            drawn_q.append(str(text))
+            return orig_text(self, xy, text, *args, **kwargs)
+
+        monkeypatch.setattr(ImageDraw.ImageDraw, "text", _capture_q)
+        img_q = renderer.render_quiz_question(quiz, 0, orient, selected_opt="A")
+        assert len(renderer.encode(img_q, orient, "1bit")) == FRAME_BYTES_1BIT
+        joined_q = " ".join(drawn_q)
+        # Verify final words of stem and all 4 options were actually drawn (zero cutoff)
+        for sentinel in ("touchdown?", "adjusting pedal.", "left pedal.", "tarmac.", "right-skid-low attitude."):
+            assert sentinel in joined_q, f"Missing {sentinel!r} in {orient} quiz question"
+
+        def _capture_e(self, xy, text, *args, **kwargs):
+            drawn_e.append(str(text))
+            return orig_text(self, xy, text, *args, **kwargs)
+
+        monkeypatch.setattr(ImageDraw.ImageDraw, "text", _capture_e)
+        img_e = renderer.render_quiz_explanation(quiz, 0, "A", orient)
+        assert len(renderer.encode(img_e, orient, "1bit")) == FRAME_BYTES_1BIT
+        joined_e = " ".join(drawn_e)
+        for sentinel in ("collective-pedal coupling", "left pedal.", "firmly on the ground."):
+            assert sentinel in joined_e, f"Missing {sentinel!r} in {orient} quiz explanation"
+

@@ -97,9 +97,13 @@ class EinkRenderer:
     """Pure-Pillow deterministic renderer for all Cabri G2 Coach e-ink screens."""
 
     def __init__(self):
+        self.f_xxs = _load_font(FONT_CANDIDATES, 12)
+        self.f_13 = _load_font(FONT_CANDIDATES, 13)
         self.f_xs = _load_font(FONT_CANDIDATES, 14)
         self.f_sm = _load_font(FONT_CANDIDATES, 17)
         self.f_md = _load_font(FONT_CANDIDATES, 20)
+        self.f_b_xxs = _load_font(FONT_BOLD_CANDIDATES, 13)
+        self.f_b_xs = _load_font(FONT_BOLD_CANDIDATES, 14)
         self.f_b_sm = _load_font(FONT_BOLD_CANDIDATES, 16)
         self.f_b_md = _load_font(FONT_BOLD_CANDIDATES, 21)
         self.f_b_lg = _load_font(FONT_BOLD_CANDIDATES, 28)
@@ -117,9 +121,11 @@ class EinkRenderer:
 
     def _draw_header(self, draw: ImageDraw.ImageDraw, w: int, title: str, right_badge: str) -> int:
         draw.rectangle([0, 0, w, 46], fill=0)
-        draw.text((14, 11), title, fill=255, font=self.f_b_md)
         bbox = draw.textbbox((0, 0), right_badge, font=self.f_mono)
         bw = bbox[2] - bbox[0]
+        max_title_w = max(80, w - bw - 38)
+        safe_title = self._truncate_to_width(draw, title, self.f_b_md, max_title_w)
+        draw.text((14, 11), safe_title, fill=255, font=self.f_b_md)
         draw.text((w - bw - 14, 13), right_badge, fill=255, font=self.f_mono)
         return 54
 
@@ -177,6 +183,76 @@ class EinkRenderer:
             )
         return x0 - 4, h
 
+    def _wrap_lines(
+        self,
+        draw: ImageDraw.ImageDraw,
+        text: str,
+        font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+        max_w: int,
+    ) -> list[str]:
+        """Word-wrap text using exact rendered pixel widths so lines never overflow or waste space."""
+        if max_w <= 20:
+            return [text] if text else []
+        out: list[str] = []
+        for para in text.splitlines():
+            words = para.split()
+            if not words:
+                out.append("")
+                continue
+            cur = ""
+            for word in words:
+                candidate = f"{cur} {word}" if cur else word
+                if draw.textlength(candidate, font=font) <= max_w:
+                    cur = candidate
+                else:
+                    if cur:
+                        out.append(cur)
+                        cur = ""
+                    if draw.textlength(word, font=font) <= max_w:
+                        cur = word
+                    else:
+                        # Hard-break an unusually long token on character boundaries
+                        chunk = ""
+                        for ch in word:
+                            if chunk and draw.textlength(chunk + ch, font=font) > max_w:
+                                out.append(chunk)
+                                chunk = ch
+                            else:
+                                chunk += ch
+                        cur = chunk
+            if cur:
+                out.append(cur)
+        return out
+
+    def _layout_rich_text(
+        self,
+        draw: ImageDraw.ImageDraw,
+        text: str,
+        max_w: int,
+        font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+        heading_font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+        line_h: int,
+    ) -> tuple[list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont, int]], int]:
+        """Lay out markdown-lite text into (line, font, y_advance) tuples and total pixel height."""
+        rows: list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont, int]] = []
+        total_h = 0
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                gap = max(6, line_h // 2)
+                rows.append(("", font, gap))
+                total_h += gap
+                continue
+            is_heading = stripped.startswith("#")
+            cur_font = heading_font if is_heading else font
+            clean = stripped.lstrip("# ").replace("**", "")
+            wrapped = self._wrap_lines(draw, clean, cur_font, max_w) or [""]
+            adv = line_h + (2 if is_heading else 0)
+            for line in wrapped:
+                rows.append((line, cur_font, adv))
+                total_h += adv
+        return rows, total_h
+
     def _draw_wrapped(
         self,
         draw: ImageDraw.ImageDraw,
@@ -188,20 +264,49 @@ class EinkRenderer:
         font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
         line_h: int,
         fill: int = 0,
+        heading_font: ImageFont.FreeTypeFont | ImageFont.ImageFont | None = None,
     ) -> int:
-        approx_chars = max(18, int(max_w / max(7, line_h * 0.45)))
-        for raw_line in text.splitlines():
-            stripped = raw_line.strip()
-            if not stripped:
-                y += line_h // 2
-                continue
-            cur_font = self.f_b_md if stripped.startswith("#") else font
-            clean = stripped.lstrip("# ").replace("**", "")
-            for line in textwrap.wrap(clean, width=approx_chars) or [""]:
-                if y + line_h > max_y:
-                    return y
+        rows, _ = self._layout_rich_text(draw, text, max_w, font, heading_font or self.f_b_md, line_h)
+        for line, cur_font, adv in rows:
+            if y + adv > max_y:
+                return y
+            if line:
                 draw.text((x, y), line, fill=fill, font=cur_font)
-                y += line_h
+            y += adv
+        return y
+
+    def _draw_fitted_wrapped(
+        self,
+        draw: ImageDraw.ImageDraw,
+        text: str,
+        x: int,
+        y: int,
+        max_w: int,
+        max_y: int,
+        fill: int = 0,
+        tiers: list[tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, ImageFont.FreeTypeFont | ImageFont.ImageFont, int]] | None = None,
+    ) -> int:
+        """Render rich wrapped text using the largest font tier that fits completely within max_y."""
+        avail_h = max(24, max_y - y)
+        font_tiers = tiers or [
+            (self.f_md, self.f_b_md, 26),
+            (self.f_sm, self.f_b_sm, 22),
+            (self.f_xs, self.f_b_xs, 18),
+            (self.f_13, self.f_b_xxs, 16),
+            (self.f_xxs, self.f_b_xxs, 15),
+        ]
+        chosen_rows: list[tuple[str, ImageFont.FreeTypeFont | ImageFont.ImageFont, int]] = []
+        for body_font, head_font, lh in font_tiers:
+            rows, total_h = self._layout_rich_text(draw, text, max_w, body_font, head_font, lh)
+            chosen_rows = rows
+            if total_h <= avail_h:
+                break
+        for line, cur_font, adv in chosen_rows:
+            if y + adv > max_y:
+                return y
+            if line:
+                draw.text((x, y), line, fill=fill, font=cur_font)
+            y += adv
         return y
 
     def render_home(
@@ -437,14 +542,14 @@ class EinkRenderer:
         )
 
     def render_lesson_page(self, lesson: LessonData, page_idx: int, orientation: Orientation = "portrait") -> Image.Image:
-        """Render a single paginated lesson page."""
+        """Render a single paginated lesson page (auto-fits font so no text is cut off)."""
         img, draw, w, h = self._canvas(orientation)
         pages = lesson.pages or [lesson.markdown]
         total = len(pages)
         idx = max(0, min(page_idx, total - 1))
         y = self._draw_header(draw, w, f"DAY {lesson.day} LESSON", f"P {idx + 1}/{total}")
         cw, cy_max = self._draw_softkeys(draw, w, h, orientation, ["Prev", "Next", "Quiz 10Q", "Complete"])
-        self._draw_wrapped(draw, pages[idx], 18, y + 10, cw - 36, cy_max - 10, self.f_md, 26)
+        self._draw_fitted_wrapped(draw, pages[idx], 18, y + 10, cw - 36, cy_max - 8)
         return img
 
     def render_quiz_question(
@@ -454,37 +559,102 @@ class EinkRenderer:
         orientation: Orientation = "portrait",
         selected_opt: str | None = None,
     ) -> Image.Image:
-        """Render a multiple-choice quiz question with A/B/C/D options."""
+        """Render a multiple-choice quiz question with dynamically sized boxes so no text is truncated."""
         img, draw, w, h = self._canvas(orientation)
         q = quiz.questions[q_idx]
         active_idx = {"A": 0, "B": 1, "C": 2, "D": 3}.get(selected_opt or "")
-        y = self._draw_header(draw, w, quiz.topic[:24], f"Q {q_idx + 1}/{len(quiz.questions)}")
+        y_top = self._draw_header(draw, w, quiz.topic, f"Q {q_idx + 1}/{len(quiz.questions)}")
         cw, cy_max = self._draw_softkeys(
             draw, w, h, orientation, ["Ans A", "Ans B", "Ans C", "Ans D"], active_idx=active_idx
         )
 
-        y = self._draw_wrapped(draw, q.stem, 18, y + 12, cw - 36, y + 210, self.f_b_md, 27)
-        y += 14
-        for letter in ("A", "B", "C", "D"):
-            box_h = 74 if orientation == "portrait" else 56
-            if y + box_h > cy_max - 4:
+        letters = ("A", "B", "C", "D")
+        avail_h = max(120, (cy_max - 8) - (y_top + 10))
+        stem_max_w = cw - 36
+        opt_max_w = cw - 52
+
+        # Try progressively more compact typography tiers until the full stem + all 4 options fit completely
+        tiers = [
+            (self.f_b_md, 25, self.f_sm, 21, 10, 12, 10),
+            (self.f_b_md, 24, self.f_sm, 20, 8, 10, 8),
+            (self.f_b_sm, 20, self.f_sm, 20, 7, 10, 7),
+            (self.f_b_sm, 19, self.f_xs, 17, 6, 8, 6),
+            (self.f_b_xs, 17, self.f_13, 15, 5, 6, 5),
+            (self.f_b_xxs, 15, self.f_xxs, 14, 4, 5, 4),
+        ]
+
+        chosen_layout = None
+        for stem_font, stem_lh, opt_font, opt_lh, pad_y, stem_gap, opt_gap in tiers:
+            stem_lines = self._wrap_lines(draw, q.stem, stem_font, stem_max_w) or [""]
+            opt_wrapped = {
+                letter: self._wrap_lines(draw, f"{letter}) {q.options[letter]}", opt_font, opt_max_w) or [f"{letter})"]
+                for letter in letters
+            }
+            stem_h = len(stem_lines) * stem_lh
+            box_heights = {
+                letter: max(opt_lh + pad_y * 2, len(opt_wrapped[letter]) * opt_lh + pad_y * 2)
+                for letter in letters
+            }
+            total_h = stem_h + stem_gap + sum(box_heights.values()) + opt_gap * (len(letters) - 1)
+            chosen_layout = (
+                stem_font,
+                stem_lh,
+                opt_font,
+                opt_lh,
+                pad_y,
+                stem_gap,
+                opt_gap,
+                stem_lines,
+                opt_wrapped,
+                box_heights,
+                total_h,
+            )
+            if total_h <= avail_h:
                 break
+
+        assert chosen_layout is not None
+        (
+            stem_font,
+            stem_lh,
+            opt_font,
+            opt_lh,
+            pad_y,
+            stem_gap,
+            opt_gap,
+            stem_lines,
+            opt_wrapped,
+            box_heights,
+            total_h,
+        ) = chosen_layout
+
+        # If comfortable vertical slack remains, add gentle breathing room to short option boxes
+        slack = max(0, avail_h - total_h)
+        min_box_h = 56 if orientation == "portrait" else 44
+        for letter in letters:
+            if box_heights[letter] < min_box_h and slack > 0:
+                add = min(slack, min_box_h - box_heights[letter])
+                box_heights[letter] += add
+                slack -= add
+
+        y = y_top + 10
+        for line in stem_lines:
+            draw.text((18, y), line, fill=0, font=stem_font)
+            y += stem_lh
+        y += stem_gap
+
+        for letter in letters:
+            bh = box_heights[letter]
             is_sel = selected_opt == letter
             draw.rounded_rectangle(
-                [16, y, cw - 16, y + box_h], radius=6, fill=(0 if is_sel else 255), outline=0, width=2
+                [16, y, cw - 16, y + bh], radius=6, fill=(0 if is_sel else 255), outline=0, width=2
             )
-            self._draw_wrapped(
-                draw,
-                f"{letter}) {q.options[letter]}",
-                26,
-                y + 10,
-                cw - 52,
-                y + box_h - 4,
-                self.f_sm,
-                21,
-                fill=(255 if is_sel else 0),
-            )
-            y += box_h + 10
+            lines = opt_wrapped[letter]
+            text_block_h = len(lines) * opt_lh
+            ty = y + max(pad_y, (bh - text_block_h) // 2)
+            for line in lines:
+                draw.text((26, ty), line, fill=(255 if is_sel else 0), font=opt_font)
+                ty += opt_lh
+            y += bh + opt_gap
         return img
 
     def render_quiz_explanation(
@@ -495,7 +665,7 @@ class EinkRenderer:
         orientation: Orientation = "portrait",
         cursor: int | None = None,
     ) -> Image.Image:
-        """Render immediate quiz answer feedback and explanation."""
+        """Render immediate quiz answer feedback and full explanation with zero text truncation."""
         img, draw, w, h = self._canvas(orientation)
         q = quiz.questions[q_idx]
         is_correct = chosen_opt == q.correct
@@ -505,12 +675,31 @@ class EinkRenderer:
             draw, w, h, orientation, ["Next Q", "Listen", "WeakSpot", "Home"], active_idx=cursor
         )
 
-        draw.rounded_rectangle([16, y + 10, cw - 16, y + 84], radius=6, fill=(240 if is_correct else 0), outline=0, width=2)
+        # Dynamic-height summary banner (wraps full Concept without chopping)
+        concept_lines = self._wrap_lines(draw, f"Concept: {q.concept}", self.f_sm, cw - 56) or [""]
+        banner_h = 44 + len(concept_lines) * 20 + 10
+        draw.rounded_rectangle(
+            [16, y + 10, cw - 16, y + 10 + banner_h],
+            radius=6,
+            fill=(240 if is_correct else 0),
+            outline=0,
+            width=2,
+        )
         fg = 0 if is_correct else 255
-        draw.text((28, y + 20), f"Your answer: {chosen_opt}  |  Correct: {q.correct}", fill=fg, font=self.f_b_md)
-        draw.text((28, y + 50), f"Concept: {q.concept[:42]}", fill=fg, font=self.f_sm)
+        draw.text((28, y + 18), f"Your answer: {chosen_opt}  |  Correct: {q.correct}", fill=fg, font=self.f_b_md)
+        cy = y + 46
+        for cline in concept_lines:
+            draw.text((28, cy), cline, fill=fg, font=self.f_sm)
+            cy += 20
 
-        self._draw_wrapped(draw, q.explanation, 18, y + 102, cw - 36, cy_max - 12, self.f_md, 27)
+        body_y = y + 10 + banner_h + 12
+        correct_text = q.options.get(q.correct, "")
+        full_body = (
+            f"# Correct Answer ({q.correct})\n{correct_text}\n\n# Explanation\n{q.explanation}"
+            if correct_text
+            else q.explanation
+        )
+        self._draw_fitted_wrapped(draw, full_body, 18, body_y, cw - 36, cy_max - 8)
         return img
 
     def render_ptt_reply(
@@ -521,11 +710,11 @@ class EinkRenderer:
         total_pages: int,
         orientation: Orientation = "portrait",
     ) -> Image.Image:
-        """Render a paginated PTT voice coach or RT drill reply screen."""
+        """Render a paginated PTT voice coach or RT drill reply screen (auto-fits font)."""
         img, draw, w, h = self._canvas(orientation)
-        y = self._draw_header(draw, w, title[:24], f"P {page_idx + 1}/{max(1, total_pages)}")
+        y = self._draw_header(draw, w, title, f"P {page_idx + 1}/{max(1, total_pages)}")
         cw, cy_max = self._draw_softkeys(draw, w, h, orientation, ["Play Audio", "Next Pg", "RT Mode", "Home"])
-        self._draw_wrapped(draw, page_text, 18, y + 12, cw - 36, cy_max - 12, self.f_md, 26)
+        self._draw_fitted_wrapped(draw, page_text, 18, y + 12, cw - 36, cy_max - 8)
         return img
 
     def render_ehle_atis(
@@ -676,13 +865,23 @@ class EinkRenderer:
             ("VRS Envelope", "<24 KIAS + >300 fpm descent + 20-100% power"),
         ]
         row_y = y + 8
-        for k, v in rows:
-            if row_y + 34 > cy_max:
-                break
-            draw.text((18, row_y), k, fill=0, font=self.f_b_sm)
-            draw.text((195, row_y), v, fill=0, font=self.f_sm)
-            draw.line([16, row_y + 28, cw - 16, row_y + 28], fill=0, width=1)
-            row_y += 34
+        if orientation == "portrait":
+            for k, v in rows:
+                if row_y + 40 > cy_max:
+                    break
+                draw.text((18, row_y), k, fill=0, font=self.f_b_sm)
+                end_y = self._draw_wrapped(draw, v, 24, row_y + 20, cw - 42, cy_max - 4, self.f_xs, 17)
+                draw.line([16, end_y + 4, cw - 16, end_y + 4], fill=0, width=1)
+                row_y = end_y + 10
+        else:
+            for k, v in rows:
+                if row_y + 34 > cy_max:
+                    break
+                draw.text((18, row_y + 2), k, fill=0, font=self.f_b_sm)
+                end_y = self._draw_wrapped(draw, v, 190, row_y + 2, cw - 206, cy_max - 4, self.f_xs, 17)
+                sep_y = max(row_y + 28, end_y + 4)
+                draw.line([16, sep_y, cw - 16, sep_y], fill=0, width=1)
+                row_y = sep_y + 7
         return img
 
     def render_cabri_flows(
@@ -707,22 +906,21 @@ class EinkRenderer:
             "## SHORT-FINAL ETL LOSS (<16 KT)\n"
             "- Expect nose-down pitch & sink -> aft cyclic + up-collective + RIGHT pedal."
         )
-        self._draw_wrapped(draw, flows, 18, y + 10, cw - 36, cy_max - 10, self.f_sm, 23)
+        self._draw_fitted_wrapped(draw, flows, 18, y + 10, cw - 36, cy_max - 8)
         return img
 
     def render_weak_spots(
         self, progress: ProgressLog, orientation: Orientation = "portrait", cursor: int | None = None
     ) -> Image.Image:
-        """Render the logged weak-spots drill list."""
+        """Render the logged weak-spots drill list (auto-fits so all items stay visible)."""
         img, draw, w, h = self._canvas(orientation)
         y = self._draw_header(draw, w, "WEAK SPOTS TO DRILL", f"{len(progress.weak_spots_to_drill)} ITEMS")
         cw, cy_max = self._draw_softkeys(
             draw, w, h, orientation, ["Quiz 10Q", "EHLE Map", "Limits", "Home"], active_idx=cursor
         )
-        cur_y = y + 14
-        for idx, spot in enumerate(progress.weak_spots_to_drill or ["All clear!"], start=1):
-            cur_y = self._draw_wrapped(draw, f"{idx}. {spot}", 18, cur_y, cw - 36, cy_max - 12, self.f_md, 25)
-            cur_y += 10
+        spots = progress.weak_spots_to_drill or ["All clear!"]
+        body = "\n\n".join(f"{idx}. {spot}" for idx, spot in enumerate(spots, start=1))
+        self._draw_fitted_wrapped(draw, body, 18, y + 12, cw - 36, cy_max - 8)
         return img
 
     def render_idle_dashboard(self, progress: ProgressLog, weather: EhleWeather, battery_pct: int = 100) -> Image.Image:
