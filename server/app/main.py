@@ -658,6 +658,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sound: bool = True,
         cursor: int | None = None,
         list_id: str = "preflight",
+        volume: int = 70,
+        msfs_url: str = "",
     ):
         progress, instructions = await _get_context(prof)
         wx = await weather_svc.get_weather()
@@ -672,6 +674,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 1,
                 "",
             )
+        if screen_id == "comms":
+            return renderer.render_comms_hub(wx, orientation=orientation, cursor=cursor), orientation, "1bit", 1, ""
+        if screen_id == "sim_practice":
+            summaries = _msfs_for(prof).list_summaries(limit=50)
+            mstate = _missions_for(prof).load()
+            armed_title = ""
+            if mstate.armed_mission_id and mstate.armed_mission_id in MISSION_IDS:
+                rwy = _resolve_mission_rwy(wx, mstate.rwy_override)
+                armed_title = build_mission_brief(mstate.armed_mission_id, rwy, wx=wx).title
+            return (
+                renderer.render_sim_practice_hub(
+                    flight_count=len(summaries),
+                    latest_score=(summaries[0].overall_score if summaries else None),
+                    armed_mission_title=armed_title,
+                    msfs_url=msfs_url,
+                    orientation=orientation,
+                    cursor=cursor,
+                ),
+                orientation,
+                "1bit",
+                1,
+                "",
+            )
+        if screen_id == "kneepad":
+            return renderer.render_kneepad_hub(progress, orientation=orientation, cursor=cursor), orientation, "1bit", 1, ""
         if screen_id == "settings":
             man = _packer_for(prof).get_manifest()
             off_txt = f"v{man.version[:8]} ({len(man.assets)} files)" if man else "Not synced (press S3)"
@@ -685,6 +712,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     offline_status=off_txt,
                     orientation=orientation,
                     cursor=cursor,
+                    volume_pct=volume,
+                    msfs_url=msfs_url,
                 ),
                 orientation,
                 "1bit",
@@ -843,6 +872,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sound: bool = True,
         cursor: int | None = None,
         list_id: str = "preflight",
+        volume: int = Query(default=70, ge=0, le=100),
+        msfs_url: str = "",
         prof: ProfileConfig = Depends(resolve_profile),
     ):
         img, actual_orient, fmt, total_pages, audio_id = await _render_screen_image(
@@ -860,6 +891,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             sound=sound,
             cursor=cursor,
             list_id=list_id,
+            volume=volume,
+            msfs_url=msfs_url,
         )
         return _frame_response(img, actual_orient, fmt, total_pages=total_pages, audio_id=audio_id)
 

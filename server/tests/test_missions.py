@@ -1402,19 +1402,30 @@ def test_home_rotary_pills_highlight_missions_debrief_and_settings(tmp_path: Pat
     client = TestClient(create_app(settings))
     headers = {"Authorization": "Bearer secret-tok"}
     frames = []
-    for cur in (4, 5, 6):
+    for cur in range(6):
         resp = client.get(f"/api/v1/screen/home?orientation=portrait&cursor={cur}", headers=headers)
         assert resp.status_code == 200
         assert len(resp.content) == 48000
         frames.append(resp.content)
-    assert len(set(frames)) == 3
+    assert len(set(frames)) == 6
+
+    for hub in ("comms", "sim_practice", "kneepad"):
+        r_hub = client.get(f"/api/v1/screen/{hub}?orientation=portrait&cursor=0", headers=headers)
+        assert r_hub.status_code == 200
+        assert len(r_hub.content) == 48000
+
+    r_vol0 = client.get("/api/v1/screen/settings?orientation=portrait&volume=20", headers=headers)
+    r_vol1 = client.get("/api/v1/screen/settings?orientation=portrait&volume=90", headers=headers)
+    assert r_vol0.status_code == 200 and r_vol1.status_code == 200
+    assert r_vol0.content != r_vol1.content
 
     emu = client.get("/emulator")
     assert emu.status_code == 200
-    assert 'if (screenId === "home") return 7;' in emu.text
+    assert 'if (screenId === "home") return 6;' in emu.text
+    assert 'state.screen === "home" && state.cursor === 2' in emu.text
+    assert 'state.screen === "home" && state.cursor === 3' in emu.text
     assert 'state.screen === "home" && state.cursor === 4' in emu.text
     assert 'state.screen === "home" && state.cursor === 5' in emu.text
-    assert 'state.screen === "home" && state.cursor === 6' in emu.text
 def test_sim_weather_prescriptions_live_vs_custom_and_advisories() -> None:
     from app.ehle_weather import parse_ehle_metar
     from app.missions import compute_sim_weather

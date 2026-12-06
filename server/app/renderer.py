@@ -214,73 +214,227 @@ class EinkRenderer:
         profile_label: str = "",
         cursor: int | None = None,
     ) -> Image.Image:
-        """Render the Home screen with study progress, EHLE strip, and weak spots."""
+        """Render the 6-category Home menu with compact Day/EHLE strip."""
         img, draw, w, h = self._canvas(orientation)
         badge = f"{'ONLINE' if online else 'OFFLINE'} {battery_pct}%"
         title = f"CABRI G2 • {profile_label[:12].upper()}" if profile_label else "CABRI G2 COACH"
         y = self._draw_header(draw, w, title, badge)
-        sk_active = cursor if cursor in (0, 1, 2, 3) else None
         cw, cy_max = self._draw_softkeys(
-            draw, w, h, orientation, ["Lesson", "Quiz", "EHLE ATIS", "Kneeboard"], active_idx=sk_active
+            draw, w, h, orientation, ["Lesson", "Quiz", "Sim Prac", "Kneepad"], active_idx=None
         )
 
-        # Status card
-        draw.rounded_rectangle([14, y + 8, cw - 14, y + 132], radius=8, outline=0, width=2)
-        draw.text((28, y + 18), f"NEXT LESSON: DAY {progress.next_day} / 37", fill=0, font=self.f_b_lg)
+        # Compact status banner (Day progress + Live EHLE active RWY)
         done = len(progress.completed_days)
-        bar_w = cw - 56
-        draw.rectangle([28, y + 60, 28 + bar_w, y + 78], outline=0, width=2)
-        fill_w = int(bar_w * min(1.0, done / 37.0))
-        if fill_w > 2:
-            draw.rectangle([30, y + 62, 28 + fill_w, y + 76], fill=0)
-        draw.text((28, y + 90), f"Completed: {done}/37  |  Quizzes: {len(progress.quiz_history)}", fill=0, font=self.f_sm)
-
-        # Live EHLE Strip
-        y2 = y + 148
-        draw.rounded_rectangle([14, y2, cw - 14, y2 + 96], radius=8, fill=240, outline=0, width=2)
-        draw.text((28, y2 + 12), f"EHLE ACTIVE: RWY {weather.active_rwy} ({weather.circuit_dir} SOUTH)", fill=0, font=self.f_b_md)
-        wind_txt = (
-            f"WIND {_format_wind_dir(weather.wind_dir_deg)}/{weather.wind_speed_kt}kt  "
-            f"QNH {weather.qnh_hpa}  DA {weather.density_altitude_ft}ft"
+        banner_h = 68 if orientation == "portrait" else 56
+        draw.rounded_rectangle([14, y + 6, cw - 14, y + 6 + banner_h], radius=8, fill=240, outline=0, width=2)
+        draw.text(
+            (26, y + 13),
+            f"DAY {progress.next_day}/37 ({done} done)  |  EHLE RWY {weather.active_rwy} {weather.circuit_dir}",
+            fill=0,
+            font=self.f_b_sm,
         )
-        draw.text((28, y2 + 44), wind_txt, fill=0, font=self.f_mono)
-        draw.text((28, y2 + 70), "ATIS 120.730  |  DEL 123.680  |  TWR 135.180", fill=0, font=self.f_xs)
+        wind_txt = (
+            f"WND {_format_wind_dir(weather.wind_dir_deg)}/{weather.wind_speed_kt}kt  "
+            f"QNH {weather.qnh_hpa}  DA {weather.density_altitude_ft}ft  "
+            f"WS:{len(progress.weak_spots_to_drill)}"
+        )
+        draw.text(
+            (26, y + (40 if orientation == "portrait" else 34)),
+            self._truncate_to_width(draw, wind_txt, self.f_mono, cw - 52),
+            fill=0,
+            font=self.f_mono,
+        )
 
-        # Top weak spots
-        y3 = y2 + 110
-        draw.text((18, y3), "WEAK SPOTS TO DRILL", fill=0, font=self.f_b_md)
-        y3 += 28
-        spots_max_y = cy_max - 58
-        spots = progress.weak_spots_to_drill[:4] or ["No weak spots logged yet!"]
-        for spot in spots:
-            if y3 + 22 > spots_max_y:
-                break
-            y3 = self._draw_wrapped(draw, f"- {spot}", 22, y3, cw - 40, spots_max_y, self.f_sm, 22)
-            y3 += 4
+        # 6 Category Menu (EC11 rotary selectable: 0..5)
+        categories = (
+            ("1. Lesson", f"Day {progress.next_day}/37 study & key flows"),
+            ("2. Quiz", f"10Q/20Q drill ({len(progress.weak_spots_to_drill)} weak spots)"),
+            ("3. Communications trainer", "EHLE RT drills (123.680 / 135.180) & ATIS"),
+            ("4. Simulator practice", "MSFS Live Coach, Missions & Debriefs"),
+            ("5. Kneepad mode", "Checklists, EHLE Map, Limits & Flows"),
+            ("6. Settings", "Profile, Volume, Wi-Fi & MSFS PC URL"),
+        )
+        selected_idx = cursor if cursor in range(len(categories)) else 0
+        list_y = y + 6 + banner_h + (12 if orientation == "portrait" else 8)
+        footer_h = 26
+        avail_h = max(120, (cy_max - footer_h) - list_y)
+        gap = 8 if orientation == "portrait" else 5
+        row_h = max(36, (avail_h - gap * (len(categories) - 1)) // len(categories))
 
-        draw.text((18, cy_max - 54), "Knob: Navigate & Push | PTT: Voice | 2x HOME: Flip", fill=0, font=self.f_xs)
-        footer_pills = ((4, "Missions"), (5, "Debrief"), (6, "Settings"))
-        gap = 10
-        usable_w = (cw - 28) - gap * (len(footer_pills) - 1)
-        pill_w = usable_w // len(footer_pills)
-        pill_y0, pill_y1 = cy_max - 34, cy_max - 6
-        for i, (pill_cursor, pill_label) in enumerate(footer_pills):
-            px0 = 14 + i * (pill_w + gap)
-            px1 = (cw - 14) if i == len(footer_pills) - 1 else (px0 + pill_w)
-            selected = cursor == pill_cursor
+        for idx, (cat_title, cat_sub) in enumerate(categories):
+            ry0 = list_y + idx * (row_h + gap)
+            ry1 = ry0 + row_h
+            is_sel = idx == selected_idx
             draw.rounded_rectangle(
-                [px0, pill_y0, px1, pill_y1],
-                radius=5,
-                fill=(0 if selected else 255),
+                [14, ry0, cw - 14, ry1],
+                radius=7,
+                fill=(0 if is_sel else 255),
                 outline=0,
-                width=2,
+                width=(3 if is_sel else 2),
             )
-            tb = draw.textbbox((0, 0), pill_label, font=self.f_b_sm)
-            tw, th = tb[2] - tb[0], tb[3] - tb[1]
-            tx = px0 + max(6, ((px1 - px0) - tw) // 2)
-            ty = pill_y0 + ((pill_y1 - pill_y0) - th) // 2 - tb[1]
-            draw.text((tx, ty), pill_label, fill=(255 if selected else 0), font=self.f_b_sm)
+            fg = 255 if is_sel else 0
+            prefix = "> " if is_sel else "  "
+            if row_h >= 56:
+                draw.text((24, ry0 + 8), f"{prefix}{cat_title}", fill=fg, font=self.f_b_md)
+                draw.text(
+                    (40, ry0 + 36),
+                    self._truncate_to_width(draw, cat_sub, self.f_xs, cw - 68),
+                    fill=fg,
+                    font=self.f_xs,
+                )
+            else:
+                draw.text((24, ry0 + max(4, (row_h - 18) // 2)), f"{prefix}{cat_title}", fill=fg, font=self.f_b_sm)
+                sub_short = self._truncate_to_width(draw, cat_sub, self.f_xs, max(120, cw - 290))
+                sb = draw.textbbox((0, 0), sub_short, font=self.f_xs)
+                sw = sb[2] - sb[0]
+                if cw - sw - 26 > 265:
+                    draw.text((cw - sw - 24, ry0 + max(6, (row_h - 14) // 2)), sub_short, fill=fg, font=self.f_xs)
+
+        draw.text(
+            (18, cy_max - 22),
+            "Knob: Select & Push | PTT: Voice Coach | 2x HOME: Rotate",
+            fill=0,
+            font=self.f_xs,
+        )
         return img
+
+    def _render_category_hub(
+        self,
+        title: str,
+        badge: str,
+        banner_line1: str,
+        banner_line2: str,
+        items: list[tuple[str, str]],
+        softkeys: list[str],
+        orientation: Orientation = "portrait",
+        cursor: int | None = None,
+    ) -> Image.Image:
+        """Render a clean numbered sub-menu hub for Comms, Sim Practice, or Kneepad."""
+        img, draw, w, h = self._canvas(orientation)
+        y = self._draw_header(draw, w, title, badge)
+        sk_active = cursor if cursor in (0, 1, 2, 3) else None
+        cw, cy_max = self._draw_softkeys(draw, w, h, orientation, softkeys, active_idx=sk_active)
+
+        banner_h = 62 if orientation == "portrait" else 52
+        draw.rounded_rectangle([14, y + 6, cw - 14, y + 6 + banner_h], radius=8, fill=240, outline=0, width=2)
+        draw.text(
+            (26, y + 12),
+            self._truncate_to_width(draw, banner_line1, self.f_b_sm, cw - 52),
+            fill=0,
+            font=self.f_b_sm,
+        )
+        draw.text(
+            (26, y + (36 if orientation == "portrait" else 31)),
+            self._truncate_to_width(draw, banner_line2, self.f_mono, cw - 52),
+            fill=0,
+            font=self.f_mono,
+        )
+
+        selected_idx = cursor if (cursor is not None and 0 <= cursor < len(items)) else 0
+        list_y = y + 6 + banner_h + 12
+        avail_h = max(120, (cy_max - 28) - list_y)
+        gap = 8 if orientation == "portrait" else 6
+        row_h = min(74, max(40, (avail_h - gap * (len(items) - 1)) // max(1, len(items))))
+
+        for idx, (label, desc) in enumerate(items):
+            ry0 = list_y + idx * (row_h + gap)
+            ry1 = ry0 + row_h
+            is_sel = idx == selected_idx
+            draw.rounded_rectangle(
+                [14, ry0, cw - 14, ry1],
+                radius=7,
+                fill=(0 if is_sel else 255),
+                outline=0,
+                width=(3 if is_sel else 2),
+            )
+            fg = 255 if is_sel else 0
+            prefix = "> " if is_sel else "  "
+            draw.text((24, ry0 + 8), f"{prefix}{label}", fill=fg, font=self.f_b_md if row_h >= 56 else self.f_b_sm)
+            if row_h >= 50:
+                draw.text(
+                    (40, ry0 + (36 if row_h >= 58 else 28)),
+                    self._truncate_to_width(draw, desc, self.f_xs, cw - 64),
+                    fill=fg,
+                    font=self.f_xs,
+                )
+
+        draw.text((18, cy_max - 22), "Knob / S1-S4: Open | PTT: Speak | HOME: Main Menu", fill=0, font=self.f_xs)
+        return img
+
+    def render_comms_hub(
+        self,
+        weather: EhleWeather,
+        orientation: Orientation = "portrait",
+        cursor: int | None = None,
+    ) -> Image.Image:
+        """Render Category 3: Communications Trainer hub."""
+        return self._render_category_hub(
+            title="COMMUNICATIONS TRAINER",
+            badge=f"RWY {weather.active_rwy}",
+            banner_line1=f"EHLE ACTIVE RWY {weather.active_rwy} ({weather.circuit_dir} SOUTH CIRCUIT)",
+            banner_line2="ATIS 120.730 | DEL 123.680 | TWR 135.180 | INFO 124.300",
+            items=[
+                ("1. Live EHLE ATIS & METAR", f"Wind {_format_wind_dir(weather.wind_dir_deg)}/{weather.wind_speed_kt}kt | QNH {weather.qnh_hpa} | Spoken ATIS"),
+                ("2. EHLE Radio Telephony Drill", "Hold PTT for Delivery/Tower phraseology critique"),
+                ("3. EHLE Circuit & Frequencies", "South-side helicopter circuit diagram & callpoints"),
+                ("4. Back to Main Menu", "Return to 6-category Home screen"),
+            ],
+            softkeys=["EHLE ATIS", "RT Drill", "EHLE Map", "Home"],
+            orientation=orientation,
+            cursor=cursor,
+        )
+
+    def render_sim_practice_hub(
+        self,
+        flight_count: int = 0,
+        latest_score: int | None = None,
+        armed_mission_title: str = "",
+        msfs_url: str = "",
+        orientation: Orientation = "portrait",
+        cursor: int | None = None,
+    ) -> Image.Image:
+        """Render Category 4: Simulator Practice hub (Live Coach, Missions, Debriefs)."""
+        score_str = f"Latest {latest_score}/100 ({flight_count} flights)" if latest_score is not None else f"{flight_count} synced flights"
+        host_str = msfs_url if msfs_url else "Set MSFS PC IP in Settings"
+        return self._render_category_hub(
+            title="SIMULATOR PRACTICE",
+            badge="MSFS 2024",
+            banner_line1=f"ARMED: {armed_mission_title or 'Auto-Recommended EHLE Mission'}",
+            banner_line2=f"LIVE COACH: {host_str[:38]}",
+            items=[
+                ("1. Live Coach (MSFS LAN)", "Real-time 4-axis director, cues & drill scoring"),
+                ("2. Instructor Missions", "9 EHLE briefs with live/custom weather prescriptions"),
+                ("3. MSFS Flight Debriefs", f"{score_str} — ENU track & envelope"),
+                ("4. Back to Main Menu", "Return to 6-category Home screen"),
+            ],
+            softkeys=["Live Coach", "Missions", "Debriefs", "Home"],
+            orientation=orientation,
+            cursor=cursor,
+        )
+
+    def render_kneepad_hub(
+        self,
+        progress: ProgressLog,
+        orientation: Orientation = "portrait",
+        cursor: int | None = None,
+    ) -> Image.Image:
+        """Render Category 5: Kneepad Mode hub (100% offline-ready aviation kneeboard)."""
+        return self._render_category_hub(
+            title="KNEPPAD MODE" if False else "KNEEPAD MODE",
+            badge="OFFLINE OK",
+            banner_line1="CABRI G2 AVIATION KNEEBOARD (100% OFFLINE)",
+            banner_line2="EHLE -13ft | NR 515-540 RPM | VNE 130kt | Max Hover 35kt",
+            items=[
+                ("1. Cabri G2 Checklists", "8 interactive tickable preflight-to-emergency lists"),
+                ("2. EHLE Circuit Diagram", "RWY 05 LH / RWY 23 RH south-side helicopter circuit"),
+                ("3. Cabri V-Speeds & Limits", "NR green arc, Vy 50kt, VNE 130kt, MAP/wind limits"),
+                ("4. Normal & Emergency Flows", "Hover, ETL, VRS recovery, autorotation, engine fail"),
+                ("5. Weak Spots to Drill", f"{len(progress.weak_spots_to_drill)} tracked concepts from quizzes & MSFS"),
+            ],
+            softkeys=["Checklists", "EHLE Map", "Limits", "Flows"],
+            orientation=orientation,
+            cursor=cursor,
+        )
 
     def render_lesson_page(self, lesson: LessonData, page_idx: int, orientation: Orientation = "portrait") -> Image.Image:
         """Render a single paginated lesson page."""
@@ -610,30 +764,47 @@ class EinkRenderer:
         offline_status: str = "Not synced",
         orientation: Orientation = "portrait",
         cursor: int | None = None,
+        volume_pct: int = 70,
+        msfs_url: str = "",
     ) -> Image.Image:
-        """Render the on-device e-ink Settings & Pilot Profile screen."""
+        """Render the on-device e-ink Settings, Volume & Pilot Profile screen."""
         img, draw, w, h = self._canvas(orientation)
+        vol = max(0, min(100, int(volume_pct)))
         y = self._draw_header(draw, w, "DEVICE SETTINGS", active_profile.id.upper()[:10])
         cw, cy_max = self._draw_softkeys(
-            draw, w, h, orientation, ["Next Prof", "Sound", "Sync Pack", "WiFi AP"], active_idx=cursor
+            draw, w, h, orientation, ["Next Prof", "Vol -/+", "Sync Pack", "WiFi AP"], active_idx=cursor
         )
 
-        card_h = 136 if orientation == "portrait" else 118
+        card_h = 166 if orientation == "portrait" else 142
         draw.rounded_rectangle([14, y + 8, cw - 14, y + 8 + card_h], radius=8, outline=0, width=2)
         ssid_txt = wifi_ssid or "Not configured"
         url_txt = (bridge_url or "Local bridge")[:36]
-        sound_txt = "ON (TTS + Chimes)" if sound_enabled else "MUTED"
+        msfs_txt = (msfs_url or "Not set (port 8765)")[:34]
+        eff_vol = vol if sound_enabled else 0
         step = 28 if orientation == "portrait" else 24
         draw.text((26, y + 16), f"Wi-Fi:   {ssid_txt[:28]}", fill=0, font=self.f_sm)
         draw.text((26, y + 16 + step), f"Bridge:  {url_txt}", fill=0, font=self.f_sm)
-        draw.text((26, y + 16 + step * 2), f"Audio:   {sound_txt}", fill=0, font=self.f_sm)
-        draw.text((26, y + 16 + step * 3), f"Offline: {offline_status[:30]}", fill=0, font=self.f_sm)
+        draw.text((26, y + 16 + step * 2), f"MSFS PC: {msfs_txt}", fill=0, font=self.f_sm)
 
-        py = y + card_h + 20
+        # Volume bar row
+        vol_y = y + 16 + step * 3
+        vol_lbl = f"Volume:  {eff_vol}%" if (sound_enabled and eff_vol > 0) else "Volume:  MUTED"
+        draw.text((26, vol_y), vol_lbl, fill=0, font=self.f_b_sm)
+        bar_x0 = 188
+        bar_x1 = cw - 28
+        if bar_x1 - bar_x0 >= 60:
+            draw.rectangle([bar_x0, vol_y + 2, bar_x1, vol_y + 18], outline=0, width=2)
+            fill_w = int((bar_x1 - bar_x0 - 4) * (eff_vol / 100.0))
+            if fill_w > 0:
+                draw.rectangle([bar_x0 + 2, vol_y + 4, bar_x0 + 2 + fill_w, vol_y + 16], fill=0)
+
+        draw.text((26, y + 16 + step * 4), f"Offline: {offline_status[:30]}", fill=0, font=self.f_sm)
+
+        py = y + card_h + 18
         draw.text((18, py), "PILOT PROFILES (S1 TO SWITCH)", fill=0, font=self.f_b_md)
-        py += 32
+        py += 30
         for prof in profiles[:5]:
-            row_h = 54 if orientation == "portrait" else 42
+            row_h = 50 if orientation == "portrait" else 38
             if py + row_h > cy_max - 26:
                 break
             is_act = prof.id == active_profile.id
@@ -648,11 +819,11 @@ class EinkRenderer:
             sync_tag = f"GitHub: {prof.github_repo}" if prof.sync_github else "Local JSON only"
             prefix = "> " if is_act else "  "
             draw.text((26, py + 7), f"{prefix}{prof.display_name} ({prof.id})", fill=fg, font=self.f_b_sm)
-            if row_h >= 50:
-                draw.text((38, py + 28), sync_tag[:42], fill=fg, font=self.f_xs)
-            py += row_h + 8
+            if row_h >= 48:
+                draw.text((38, py + 27), sync_tag[:42], fill=fg, font=self.f_xs)
+            py += row_h + 7
 
-        draw.text((18, cy_max - 22), "S3: Sync Flight-Bag Pack | S4: Wi-Fi Setup | HOME: Back", fill=0, font=self.f_xs)
+        draw.text((18, cy_max - 22), "S2/Knob: Volume | S3: Sync Pack | S4: Wi-Fi AP & OTA", fill=0, font=self.f_xs)
         return img
 
     def render_checklist(

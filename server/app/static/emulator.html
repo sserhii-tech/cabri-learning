@@ -643,8 +643,24 @@ async function handleSoftkey(idx) {
   if (state.screen === "home") {
     if (idx === 0) { state.orientation = "portrait"; state.page = 0; if (!state.offline) { drawEinkLoadingBanner("Preparing Lesson..."); await fetch(apiUrl("/api/v1/lesson/prepare"), { method:"POST", headers:{...authHeaders(),"Content-Type":"application/json"}, body:"{}" }); } await fetchScreen("lesson"); }
     if (idx === 1) await startQuiz(10);
-    if (idx === 2) { state.orientation = "landscape"; await fetchScreen("ehle_atis"); }
-    if (idx === 3) { state.orientation = "landscape"; await fetchScreen("ehle_circuit"); }
+    if (idx === 2) { state.orientation = "portrait"; state.cursor = 0; await fetchScreen("sim_practice"); }
+    if (idx === 3) { state.orientation = "portrait"; state.cursor = 0; await fetchScreen("kneepad"); }
+  } else if (state.screen === "comms") {
+    if (idx === 0) { state.orientation = "landscape"; await fetchScreen("ehle_atis"); }
+    if (idx === 1) { state.rtMode = true; await triggerDemoCoachPtt("rt_drill"); }
+    if (idx === 2) { state.orientation = "landscape"; await fetchScreen("ehle_circuit"); }
+    if (idx === 3) { state.orientation = "portrait"; state.cursor = 0; await fetchScreen("home"); }
+  } else if (state.screen === "sim_practice") {
+    if (idx === 0) { log("Live Coach connects directly from the ESP32 tablet to msfs-companion --lan (:8765)."); }
+    if (idx === 1) await openMissionBrief();
+    if (idx === 2) { state.orientation = "landscape"; state.page = 0; await fetchScreen("msfs_debrief"); }
+    if (idx === 3) { state.orientation = "portrait"; state.cursor = 0; await fetchScreen("home"); }
+  } else if (state.screen === "kneepad") {
+    if (idx === 0) { state.orientation = "portrait"; state.cursor = 0; await fetchScreen("checklist"); }
+    if (idx === 1) { state.orientation = "landscape"; await fetchScreen("ehle_circuit"); }
+    if (idx === 2) { state.orientation = "landscape"; await fetchScreen("cabri_limits"); }
+    if (idx === 3) { state.orientation = "portrait"; await fetchScreen("cabri_flows"); }
+    if (idx === 4) { state.orientation = "portrait"; await fetchScreen("weak_spots"); }
   } else if (state.screen === "settings") {
     if (idx === 0 && state.profiles.length > 0) {
       const cur = state.profiles.findIndex(p => p.id === state.activeProfileId);
@@ -864,7 +880,9 @@ document.getElementById("idleBtn").addEventListener("click", () => { state.orien
 document.getElementById("syncOfflineBtn").addEventListener("click", () => withBusy("Syncing Offline Pack...", syncOfflinePack));
 document.getElementById("offlineToggle").addEventListener("change", (e) => { state.offline = e.target.checked; log(`Mode: ${state.offline ? "OFFLINE" : "ONLINE"}`); fetchScreen(state.screen); });
 function encoderMenuSize(screenId) {
-  if (screenId === "home") return 7;
+  if (screenId === "home") return 6;
+  if (screenId === "kneepad") return 5;
+  if (screenId === "comms" || screenId === "sim_practice") return 4;
   if (screenId === "checklist") return Math.max(1, state.totalPages);
   if (screenId === "lesson" || screenId === "ptt" || screenId === "msfs_debrief" || screenId === "mission") return 0;
   if (screenId === "idle") return 0;
@@ -905,14 +923,25 @@ document.getElementById("encPush").addEventListener("click", () => {
     if (state.screen === "idle") {
       state.orientation = "portrait";
       await fetchScreen("home");
-    } else if (state.screen === "home" && state.cursor === 4) {
-      await openMissionBrief();
-    } else if (state.screen === "home" && state.cursor === 5) {
-      state.orientation = "landscape";
-      state.page = 0;
-      await fetchScreen("msfs_debrief");
-    } else if (state.screen === "home" && state.cursor === 6) {
+    } else if (state.screen === "home" && state.cursor === 0) {
+      await handleSoftkey(0);
+    } else if (state.screen === "home" && state.cursor === 1) {
+      await handleSoftkey(1);
+    } else if (state.screen === "home" && state.cursor === 2) {
       state.orientation = "portrait";
+      state.cursor = 0;
+      await fetchScreen("comms");
+    } else if (state.screen === "home" && state.cursor === 3) {
+      state.orientation = "portrait";
+      state.cursor = 0;
+      await fetchScreen("sim_practice");
+    } else if (state.screen === "home" && state.cursor === 4) {
+      state.orientation = "portrait";
+      state.cursor = 0;
+      await fetchScreen("kneepad");
+    } else if (state.screen === "home" && state.cursor === 5) {
+      state.orientation = "portrait";
+      state.cursor = 0;
       await fetchScreen("settings");
     } else if (state.screen === "checklist") {
       const lid = state.checklistIds[state.checklistIdx];

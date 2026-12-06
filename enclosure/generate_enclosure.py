@@ -73,7 +73,7 @@ SOFTKEY_YS = (103.5, 78.5, 53.5, 28.5)  # S1 (top) .. S4 (bottom), 25 mm pitch m
 # Outer control column (PTT top, HOME middle, MIC below HOME, EC11 bottom)
 PTT_X, PTT_Y = 199.0, 95.5
 PTT_CAP_W = 15.0
-PTT_CAP_CLEAR = 1.2      # Square bezel cutout = 16.2 x 16.2 mm
+PTT_CAP_CLEAR = 1.7      # Square bezel cutout = 16.7 x 16.7 mm (calibrated on Ultimaker S3 coupon)
 PTT_HOLE_DX = 25.0       # DFR0991 32 mm side (X) M3 hole pitch
 PTT_HOLE_DY = 30.0       # DFR0991 37 mm side (Y) M3 hole pitch
 
@@ -84,21 +84,21 @@ MIC_HOLE_PITCH = 11.43           # Adafruit PID 6049 exact M2 mounting hole pitc
 EC11_X, EC11_Y = 199.0, 25.5
 EC11_EAR_PITCH = 25.0            # Measured 25 mm center-to-center M3 ears (along Y)
 EC11_SHAFT_D = 6.0
-EC11_BORE_D = 8.4                # Smooth clearance for EC11 threaded collar/shaft
+EC11_BORE_D = 8.4                # Smooth clearance for EC11 threaded collar/shaft (verified perfect)
 
-# Tactile switches (6 x 6 x 5 mm)
+# Tactile switches (6 x 6 x 5 mm; flared side legs need ~7.4 mm cavity on Ultimaker S3)
 TACT_W = 6.0
 TACT_H = 5.0
-TACT_SOCKET_CLEAR = 0.25
+TACT_SOCKET_CLEAR = 1.4          # 7.4 x 7.4 mm cavity (+1.15 mm over v1 coupon)
 
-# Fastener & heat-set insert dimensions (M3 and M2)
-M3_INSERT_D = 4.3        # Standard M3 brass heat-set insert bore (4.2-4.4 mm)
+# Fastener & heat-set insert dimensions (M3 and M2 — calibrated on Ultimaker S3 coupon)
+M3_INSERT_D = 4.5        # M3 brass heat-set insert bore (+0.2 mm over v1 coupon)
 M3_INSERT_DEPTH = 5.0
 M3_CLEAR_D = 3.4         # M3 screw clearance hole
 M3_HEAD_D = 6.2          # M3 SHCS / BHCS counterbore
 M3_HEAD_DEPTH = 2.6
 
-M2_INSERT_D = 3.1        # Standard M2 brass heat-set insert bore
+M2_INSERT_D = 3.3        # M2 brass heat-set insert bore (+0.2 mm over v1 coupon)
 M2_INSERT_DEPTH = 3.6
 M2_PILOT_D = 2.0         # Direct M2 self-tapping pilot where shallow
 
@@ -113,12 +113,13 @@ CLAMP_PTS = (
 )
 
 # Panel-mount USB-C breakout (20 x 7 mm faceplate, 11 x 14 mm PCB) on bottom wall
+# Uses a bridge-free top-open U-slot in the Rear Shell capped flush by the Front Bezel seam!
 USBC_X = 162.0           # Clear of Driver HAT (ends X=148) and clamp bolts (X=107, 207)
-USBC_FACE_W = 20.4
-USBC_FACE_H = 7.4
-USBC_HOLE_PITCH = 15.0   # Standard 20 mm USB-C faceplate M2 hole spacing (verify on coupon!)
-USBC_PORT_W = 9.4
-USBC_PORT_H = 3.8
+USBC_FACE_W = 20.6       # +0.6 mm width clearance for 20 mm faceplate
+USBC_FACE_H = 7.6        # Top-open U-slot (Z = 3.4..11.0 mm) — zero bridge sag!
+USBC_HOLE_PITCH = 16.0   # M2 flange holes (~2.0 mm inset from each edge of 20 mm faceplate)
+USBC_PORT_W = 13.4       # +4.0 mm wider (9.4 -> 13.4 mm) so breakout PCB passes cleanly through slit
+USBC_PORT_H = 7.2        # Top-open U-slit (Z = 3.8..11.0 mm) — drop-in after soldering!
 
 # Rear electronics pockets (all sit inside Z = BACK_T .. REAR_SHELL_Z)
 LIPO_X0, LIPO_Y0, LIPO_W, LIPO_H = 8.0, 58.0, 77.0, 57.0          # 505573 (75 x 55 x 5.5 mm)
@@ -239,7 +240,9 @@ def build_front_bezel() -> m3d.Manifold:
         WALL_T + 1.2,
         z_split - 1.3,
     )
-    shell = shell + (lip_outer - lip_inner)
+    # Notch inner alignment lip above USB-C breakout boss so front bezel caps the U-slot cleanly
+    usbc_lip_notch = box_c(USBC_FACE_W + 5.0, 4.0, 2.0, USBC_X, WALL_T + 0.8, z_split - 1.5)
+    shell = shell + ((lip_outer - lip_inner) - usbc_lip_notch)
 
     # Screen retention frame behind front face (cradles 170.2 x 111.2 x 1.25 mm glass cleanly)
     # Screen sits at Z = OUTER_Z - FACE_T - PANEL_Z = 14.95 .. 16.20 mm
@@ -273,7 +276,7 @@ def build_front_bezel() -> m3d.Manifold:
     carrier_boss_h = (OUTER_Z - FACE_T) - carrier_seat_z  # 5.7 mm
     carrier_boss_pts = ((187.5, 114.5), (187.5, 14.5))
     for cx, cy in carrier_boss_pts:
-        bosses.append(cyl(5.2, carrier_boss_h, cx, cy, carrier_seat_z))
+        bosses.append(cyl(5.5, carrier_boss_h, cx, cy, carrier_seat_z))
         insert_holes.append(cyl(M2_INSERT_D, 4.2, cx, cy, carrier_seat_z - 0.2))
 
     # Adafruit ICS-43434 bottom-port mic mounting posts (2x M2 pilot bosses at 11.43 mm pitch along X)
@@ -399,7 +402,7 @@ def build_rear_shell() -> m3d.Manifold:
     for sx in (-PTT_HOLE_DX / 2.0, PTT_HOLE_DX / 2.0):
         for sy in (-PTT_HOLE_DY / 2.0, PTT_HOLE_DY / 2.0):
             px, py = PTT_X + sx, PTT_Y + sy
-            additions.append(cyl(6.4, ptt_standoff_h, px, py, BACK_T))
+            additions.append(cyl(6.8, ptt_standoff_h, px, py, BACK_T))
             cuts.append(cyl(M3_INSERT_D, ptt_standoff_h + BACK_T - 0.6, px, py, 0.8))
 
     # 10. EC11 Rotary Encoder M3 standoffs (25 mm ear pitch along Y, shaft 19.5 mm)
@@ -407,20 +410,21 @@ def build_rear_shell() -> m3d.Manifold:
     ec11_standoff_h = 1.6
     for sy in (-EC11_EAR_PITCH / 2.0, EC11_EAR_PITCH / 2.0):
         ex, ey = EC11_X, EC11_Y + sy
-        additions.append(cyl(6.4, ec11_standoff_h, ex, ey, BACK_T))
+        additions.append(cyl(6.8, ec11_standoff_h, ex, ey, BACK_T))
         cuts.append(cyl(M3_INSERT_D, ec11_standoff_h + BACK_T - 0.6, ex, ey, 0.8))
 
     # 11. Panel-mount USB-C breakout pocket on bottom outer wall (X = USBC_X, Y = 0)
-    # Internal PCB cradle (11 x 14 mm behind the 20 x 7 mm faceplate) + flush recessed faceplate pocket
-    additions.append(box_c(USBC_FACE_W + 4.0, 4.0, 8.6, USBC_X, WALL_T + 1.5, BACK_T))
-    # USB-C port through-slot centered at Z = BACK_T + 4.3 = 6.3 mm
-    usbc_cz = BACK_T + 4.3
-    cuts.append(box_c(USBC_PORT_W, WALL_T + 6.0, USBC_PORT_H, USBC_X, WALL_T, usbc_cz - USBC_PORT_H / 2.0))
-    # Flush outer faceplate recess (1.6 mm deep into outer bottom wall)
-    cuts.append(box_c(USBC_FACE_W, 1.8, USBC_FACE_H, USBC_X, 0.8, usbc_cz - USBC_FACE_H / 2.0))
-    # 2x M2 mounting holes on faceplate flange (horizontal along Y into thickened boss)
+    # Bridge-free top-open U-slot (Z = 3.4..11.0 mm) capped flush by the Front Bezel seam!
+    additions.append(box_c(USBC_FACE_W + 4.4, 4.0, REAR_SHELL_Z - BACK_T, USBC_X, WALL_T + 1.5, BACK_T))
+    usbc_shelf_z = REAR_SHELL_Z - USBC_FACE_H  # 3.4 mm
+    usbc_screw_z = usbc_shelf_z + 3.6          # 7.0 mm (centered on 7.0 mm faceplate)
+    # Top-open PCB pass-through U-slit (13.4 mm wide, Z = 3.8..11.5 mm)
+    cuts.append(box_c(USBC_PORT_W, WALL_T + 6.0, USBC_PORT_H + 1.0, USBC_X, WALL_T, usbc_shelf_z + 0.4))
+    # Top-open flush outer faceplate recess (20.6 mm wide, 1.8 mm deep, Z = 3.4..11.5 mm)
+    cuts.append(box_c(USBC_FACE_W, 1.8, USBC_FACE_H + 1.0, USBC_X, 0.8, usbc_shelf_z))
+    # 2x M2 mounting holes on faceplate flange (horizontal along Y into solid cheeks flanking the U-slit)
     for dx in (-USBC_HOLE_PITCH / 2.0, USBC_HOLE_PITCH / 2.0):
-        hole = cyl(M2_PILOT_D, 8.0, 0.0, 0.0, 0.0).rotate([-90.0, 0.0, 0.0]).translate([USBC_X + dx, -0.5, usbc_cz])
+        hole = cyl(M2_PILOT_D, 8.0, 0.0, 0.0, 0.0).rotate([-90.0, 0.0, 0.0]).translate([USBC_X + dx, -0.5, usbc_screw_z])
         cuts.append(hole)
 
     # 12. Two recessed kneeboard elastic strap slots in open floor corridor (X=89 mm, clear of all PCBs/LiPo/speaker)
@@ -457,12 +461,12 @@ def build_tact_carrier() -> m3d.Manifold:
     sw_pts = [(SOFTKEY_X, sy) for sy in SOFTKEY_YS] + [(HOME_X, HOME_Y)]
     sw_inner = TACT_W + TACT_SOCKET_CLEAR
     for sx, sy in sw_pts:
-        # Retention socket walls around each 6x6 mm tactile switch
-        pockets.append(box_c(sw_inner + 2.4, sw_inner + 2.4, pocket_h, sx, sy, plate_t))
+        # Retention socket walls around each 6x6 mm tactile switch (7.4 x 7.4 mm cavity)
+        pockets.append(box_c(sw_inner + 2.2, sw_inner + 2.2, pocket_h, sx, sy, plate_t))
         cuts.append(box_c(sw_inner, sw_inner, pocket_h + 0.4, sx, sy, plate_t - 0.1))
-        # Through-slots for the 4 tactile switch legs (4.5 mm x 6.5 mm standard TACT leg pattern)
-        cuts.append(box_c(1.8, 7.6, plate_t + 1.0, sx - 2.25, sy, -0.5))
-        cuts.append(box_c(1.8, 7.6, plate_t + 1.0, sx + 2.25, sy, -0.5))
+        # Through-slots for the 4 tactile switch legs (contained cleanly inside 7.4 x 7.4 mm cavity)
+        cuts.append(box_c(2.0, 7.2, plate_t + 0.6, sx - 2.45, sy, -0.5))
+        cuts.append(box_c(2.0, 7.2, plate_t + 0.6, sx + 2.45, sy, -0.5))
 
     # 2x M2 mounting screw holes matching front bezel carrier bosses
     for cx, cy in ((187.5, 114.5), (187.5, 14.5)):
@@ -559,37 +563,44 @@ def build_desk_dock() -> m3d.Manifold:
 # =============================================================================
 
 def build_fit_test_coupon() -> m3d.Manifold:
-    """Compact 68 x 38 x 6 mm print-first calibration coupon to verify every critical fit
+    """Compact 68 x 38 x 10.2 mm print-first calibration coupon to verify every critical fit
     on your Ultimaker S3 before printing the full clamshell (~15 min print):
-      - DFR0991 16.2 x 16.2 mm square cap window
+      - DFR0991 16.7 x 16.7 mm square cap window
       - EC11 Ø 8.4 mm shaft bore
-      - 6 x 6 mm tactile switch retention socket
-      - M3 (Ø 4.3 mm) & M2 (Ø 3.1 mm) heat-set insert test bores
-      - Panel-mount USB-C 20.4 x 7.4 mm faceplate recess + port slot
+      - 6 x 6 mm tactile switch retention socket (7.4 x 7.4 mm cavity)
+      - M3 (Ø 4.5 mm) & M2 (Ø 3.3 mm) heat-set insert test bores
+      - Panel-mount USB-C 20.4 x 8.4 mm faceplate recess + 9.4 x 4.2 mm port slot
     """
     plate = rrect(68.0, 38.0, 4.6, 3.0, 0.0, 0.0, 0.0)
-    # Tactile switch socket walls
+    # Tactile switch socket walls (matches build_tact_carrier exactly)
     sw_inner = TACT_W + TACT_SOCKET_CLEAR
-    sw_box = box_c(sw_inner + 2.4, sw_inner + 2.4, 2.6, 56.0, 26.0, 4.6)
-    # USB-C test wall on front edge
-    usbc_wall = box(24.0, 4.5, 9.0, 22.0, 0.0, 0.0)
+    sw_box = box_c(sw_inner + 2.2, sw_inner + 2.2, 2.6, 56.0, 26.0, 4.6)
+    # USB-C test wall on front edge (top-open bridge-free U-slot matching build_rear_shell!)
+    usbc_wall_h = 9.6  # Shelf at Z = 2.0 mm -> 7.6 mm tall top-open faceplate U-slot
+    usbc_wall = box(25.0, 4.5, usbc_wall_h, 21.5, 0.0, 0.0)
     coupon = plate + sw_box + usbc_wall
 
+    ptt_cut = PTT_CAP_W + PTT_CAP_CLEAR
+    usbc_shelf_z = usbc_wall_h - USBC_FACE_H  # 2.0 mm
+    usbc_screw_z = usbc_shelf_z + 3.6         # 5.6 mm
+
     cuts: list[m3d.Manifold] = [
-        # DFR0991 square cap window
-        rrect(16.2, 16.2, 6.0, 1.8, 5.0, 16.0, -0.5),
+        # DFR0991 square cap window (matches build_front_bezel dynamically)
+        rrect(ptt_cut, ptt_cut, 6.0, 1.8, 13.1 - ptt_cut / 2.0, 24.1 - ptt_cut / 2.0, -0.5),
         # EC11 shaft bore
         cyl(EC11_BORE_D, 6.0, 34.0, 25.0, -0.5),
-        # Tactile switch socket cavity + leg slots
+        # Tactile switch socket cavity + leg slots (matches build_tact_carrier dynamically)
         box_c(sw_inner, sw_inner, 3.0, 56.0, 26.0, 4.5),
-        box_c(1.8, 7.6, 6.0, 56.0 - 2.25, 26.0, -0.5),
-        box_c(1.8, 7.6, 6.0, 56.0 + 2.25, 26.0, -0.5),
+        box_c(2.0, 7.2, 5.2, 56.0 - 2.45, 26.0, -0.5),
+        box_c(2.0, 7.2, 5.2, 56.0 + 2.45, 26.0, -0.5),
         # M3 & M2 heat-set insert bores
         cyl(M3_INSERT_D, 5.5, 10.0, 7.5, -0.5),
         cyl(M2_INSERT_D, 5.5, 56.0, 10.0, -0.5),
-        # USB-C faceplate recess + port through-slot
-        box_c(USBC_FACE_W, 1.8, USBC_FACE_H, 34.0, 0.8, 1.0),
-        box_c(USBC_PORT_W, 7.0, USBC_PORT_H, 34.0, 2.0, 2.8),
+        # USB-C bridge-free top-open faceplate U-recess + 13.4 mm PCB U-slit + 2x M2 pilot holes
+        box_c(USBC_FACE_W, 1.8, USBC_FACE_H + 1.0, 34.0, 0.8, usbc_shelf_z),
+        box_c(USBC_PORT_W, 7.0, USBC_PORT_H + 1.0, 34.0, 2.0, usbc_shelf_z + 0.4),
+        cyl(M2_PILOT_D, 7.0, 0.0, 0.0, 0.0).rotate([-90.0, 0.0, 0.0]).translate([34.0 - USBC_HOLE_PITCH / 2.0, -0.5, usbc_screw_z]),
+        cyl(M2_PILOT_D, 7.0, 0.0, 0.0, 0.0).rotate([-90.0, 0.0, 0.0]).translate([34.0 + USBC_HOLE_PITCH / 2.0, -0.5, usbc_screw_z]),
     ]
     return coupon - m3d.Manifold.batch_boolean(cuts, m3d.OpType.Add)
 
@@ -729,8 +740,9 @@ def render_2d_layout_blueprint(out_png: Path) -> None:
         d.text(px(SOFTKEY_X - 2.5, sy + 2), f"S{idx}", fill=(0, 0, 0))
 
     # PTT PCB & glowing cap
+    ptt_cut = PTT_CAP_W + PTT_CAP_CLEAR
     rect_mm(PTT_X - 16.0, PTT_Y - 18.5, 32.0, 37.0, outline=(180, 70, 70), width=1)
-    rect_mm(PTT_X - 8.1, PTT_Y - 8.1, 16.2, 16.2, fill=(255, 215, 215), outline=(180, 0, 0), width=2)
+    rect_mm(PTT_X - ptt_cut / 2.0, PTT_Y - ptt_cut / 2.0, ptt_cut, ptt_cut, fill=(255, 215, 215), outline=(180, 0, 0), width=2)
     d.text(px(PTT_X - 5.5, PTT_Y + 2), "PTT", fill=(160, 0, 0))
 
     # HOME + MIC
