@@ -9,11 +9,14 @@
 
 namespace {
 bool beginHttpForUrl(HTTPClient& http, WiFiClient& plainClient, WiFiClientSecure& tlsClient,
-                     const String& url) {
+                     const String& url, uint16_t timeoutMs = 15000) {
+  http.setTimeout(timeoutMs);
   if (url.startsWith("https://")) {
     tlsClient.setInsecure();
+    tlsClient.setTimeout(timeoutMs);
     return http.begin(tlsClient, url);
   }
+  plainClient.setTimeout(timeoutMs);
   return http.begin(plainClient, url);
 }
 
@@ -129,8 +132,7 @@ bool BridgeClient::postJson(const TabletConfig& cfg, const String& path, const S
   WiFiClient plain;
   WiFiClientSecure tls;
   HTTPClient http;
-  http.setTimeout(35000); // Gemini lesson/quiz generation can take ~10-25 s
-  if (!beginHttpForUrl(http, plain, tls, cfg.bridgeUrl + path)) return false;
+  if (!beginHttpForUrl(http, plain, tls, cfg.bridgeUrl + path, 60000)) return false; // Gemini lesson/quiz generation
   attachBridgeHeaders(http, cfg);
   http.addHeader("Content-Type", "application/json");
 
@@ -159,8 +161,7 @@ PttUploadResult BridgeClient::uploadPttWav(const TabletConfig& cfg, const uint8_
   WiFiClient plain;
   WiFiClientSecure tls;
   HTTPClient http;
-  http.setTimeout(45000); // Multimodal audio + TTS synthesis
-  if (!beginHttpForUrl(http, plain, tls, url)) return out;
+  if (!beginHttpForUrl(http, plain, tls, url, 65000)) return out; // Multimodal audio + reasoning
   attachBridgeHeaders(http, cfg);
   http.addHeader("Content-Type", "audio/wav");
 
@@ -191,8 +192,7 @@ bool BridgeClient::streamAudioToSpeaker(const TabletConfig& cfg, const String& a
   WiFiClient plain;
   WiFiClientSecure tls;
   HTTPClient http;
-  http.setTimeout(15000);
-  if (!beginHttpForUrl(http, plain, tls, cfg.bridgeUrl + "/api/v1/audio/" + audioId)) return false;
+  if (!beginHttpForUrl(http, plain, tls, cfg.bridgeUrl + "/api/v1/audio/" + audioId, 60000)) return false;
   attachBridgeHeaders(http, cfg);
 
   int code = http.GET();

@@ -397,7 +397,7 @@ class EinkRenderer:
 
         draw.text(
             (18, cy_max - 22),
-            "Knob: Select & Push | PTT: Voice Coach | 2x HOME: Rotate",
+            "Knob: Select & Push | PTT: Coach | Hold HOME: Sleep | 2x: Rotate",
             fill=0,
             font=self.f_xs,
         )

@@ -1,5 +1,7 @@
+import asyncio
 import hmac
 import io
+import logging
 import struct
 import uuid
 from pathlib import Path
@@ -88,7 +90,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         "quizzes": {},      # quiz_id -> QuizData
         "ptt_replies": {},  # reply_id -> {title, pages, audio_id}
         "audio_clips": {},  # audio_id -> bytes (16kHz 16-bit mono PCM)
+        "audio_tasks": {},  # audio_id -> asyncio.Task (in-flight background TTS)
     }
+
+    logger = logging.getLogger("cabri_bridge")
+
+    def _start_tts_background(audio_id: str, spoken_text: str) -> None:
+        """Synthesize TTS in the background so /api/v1/voice/ptt returns the text reply immediately."""
+        async def _run() -> None:
+            try:
+                pcm = await gemini.synthesize_pcm16(spoken_text)
+                state["audio_clips"][audio_id] = pcm
+            except Exception as exc:  # pragma: no cover - defensive guard for external API failure
+                logger.warning("Background TTS failed for %s: %s", audio_id, exc)
+            finally:
+                state["audio_tasks"].pop(audio_id, None)
+
+        state["audio_tasks"][audio_id] = asyncio.create_task(_run())
 
     expected_auth = f"Bearer {cfg.device_token}"
 
@@ -583,10 +601,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             mission_eval=mission_eval,
             weather=wx,
         )
-        pcm = await gemini.synthesize_pcm16(reply_text)
         reply_id = uuid.uuid4().hex[:10]
         audio_id = uuid.uuid4().hex[:10]
-        state["audio_clips"][audio_id] = pcm
+        _start_tts_background(audio_id, reply_text)
         reply_title = (
             "EHLE RT DRILL"
             if mode == "rt_drill"
@@ -638,6 +655,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v1/audio/{audio_id}", dependencies=[Depends(require_token)])
     async def get_audio(audio_id: str):
+        task = state["audio_tasks"].get(audio_id)
+        if task is not None:
+            await task
         pcm = state["audio_clips"].get(audio_id)
         if pcm is None:
             raise HTTPException(status_code=404, detail="Audio clip not found")

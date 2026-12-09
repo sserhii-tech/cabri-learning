@@ -215,7 +215,17 @@ void TabletApp::loop() {
   delay(8);
 }
 
-void TabletApp::handleEvent(const InputEvent& ev) {
+void TabletApp::handleEvent(const InputEvent& rawEv) {
+  // Auto-align physical S1..S4 buttons to the active display orientation!
+  // Physical P0..P3 run EC11-side -> PTT-side (left->right in Portrait, bottom->top in Landscape).
+  InputEvent ev = rawEv;
+  if (currentFrameIsLandscape_) {
+    if (ev.type == InputEventType::SOFTKEY_1) ev.type = InputEventType::SOFTKEY_4;
+    else if (ev.type == InputEventType::SOFTKEY_2) ev.type = InputEventType::SOFTKEY_3;
+    else if (ev.type == InputEventType::SOFTKEY_3) ev.type = InputEventType::SOFTKEY_2;
+    else if (ev.type == InputEventType::SOFTKEY_4) ev.type = InputEventType::SOFTKEY_1;
+  }
+
   // Global HOME events
   if (ev.type == InputEventType::HOME_LONG) {
     audio_.playChime(ChimeKind::PTT_OFF);
@@ -913,6 +923,7 @@ bool TabletApp::fetchAndDrawBridgeScreen(const String& screenId, const String& e
     ScreenFrameResult res = bridge_.fetchScreen(cfg_, screenId, extraQuery);
     if (res.ok && res.data) {
       totalPages_ = max(1, res.totalPages);
+      currentFrameIsLandscape_ = (res.orientation == "landscape");
       display_.drawPackedFrame(res.data, res.len, res.is4Gray, forceFull);
       return true;
     }
@@ -923,6 +934,11 @@ bool TabletApp::fetchAndDrawBridgeScreen(const String& screenId, const String& e
   if (!offlineFallbackAsset.isEmpty()) {
     ScreenFrameResult off;
     if (bridge_.loadOfflineFrame(offlineFallbackAsset, off, offlineIs4Gray)) {
+      bool assetLandscape = (offlineFallbackAsset == "ehle_circuit.epd" ||
+                             offlineFallbackAsset == "cabri_limits.epd" ||
+                             offlineFallbackAsset == "ehle_atis.epd" ||
+                             offlineFallbackAsset == "idle_dashboard.epd");
+      currentFrameIsLandscape_ = assetLandscape;
       display_.drawPackedFrame(off.data, off.len, off.is4Gray, forceFull);
       return true;
     }
@@ -953,6 +969,7 @@ void TabletApp::renderCurrentScreen(bool forceFull) {
       if (quizIsOffline_) {
         ScreenFrameResult off;
         if (bridge_.loadOfflineFrame("quiz_0_q" + String(quizIndex_) + ".epd", off, false)) {
+          currentFrameIsLandscape_ = false;
           display_.drawPackedFrame(off.data, off.len, false, forceFull);
           break;
         }
@@ -965,6 +982,7 @@ void TabletApp::renderCurrentScreen(bool forceFull) {
       if (quizIsOffline_) {
         ScreenFrameResult off;
         if (bridge_.loadOfflineFrame("quiz_0_e" + String(quizIndex_) + ".epd", off, false)) {
+          currentFrameIsLandscape_ = false;
           display_.drawPackedFrame(off.data, off.len, false, forceFull);
           break;
         }
@@ -1387,6 +1405,7 @@ void TabletApp::enterDeepSleep(const String& reason) {
 // ---------------------------------------------------------------------------
 
 void TabletApp::drawOfflineHome() {
+  currentFrameIsLandscape_ = true;
   auto& d = display_.raw();
   d.setRotation(0);
   d.setFullWindow();
@@ -1430,6 +1449,7 @@ void TabletApp::drawOfflineHome() {
 }
 
 void TabletApp::drawOfflineKneepad() {
+  currentFrameIsLandscape_ = true;
   auto& d = display_.raw();
   d.setRotation(0);
   d.setFullWindow();
@@ -1499,6 +1519,7 @@ void TabletApp::drawOfflineChecklist() {
   checklistItemCount_ = max(1, static_cast<int>(cl.challenges.size()));
   checklistItemCursor_ = constrain(checklistItemCursor_, 0, checklistItemCount_ - 1);
 
+  currentFrameIsLandscape_ = true;
   auto& d = display_.raw();
   d.setRotation(0);
   d.setFullWindow();
@@ -1571,6 +1592,7 @@ void TabletApp::openLiveCoachPicker() {
 }
 
 void TabletApp::drawLiveCoachPicker(bool forceFull) {
+  currentFrameIsLandscape_ = true;
   auto& d = display_.raw();
   d.setRotation(0);
   if (forceFull || display_.shouldForceFull()) {
@@ -1717,6 +1739,7 @@ void TabletApp::updateLiveCoachLedAndChime() {
 }
 
 void TabletApp::drawLiveCoachActive(bool forceFull) {
+  currentFrameIsLandscape_ = true;
   auto& d = display_.raw();
   d.setRotation(0);
   if (forceFull) {
@@ -1902,6 +1925,7 @@ void TabletApp::drawLiveCoachActive(bool forceFull) {
 }
 
 void TabletApp::drawLiveCoachResult(bool forceFull) {
+  currentFrameIsLandscape_ = true;
   auto& d = display_.raw();
   d.setRotation(0);
   if (forceFull || display_.shouldForceFull()) {

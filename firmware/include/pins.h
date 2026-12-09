@@ -22,10 +22,14 @@ constexpr uint8_t I2C_ADDR_PCF8574 = 0x20; // All 3 yellow jumpers on '-'
 constexpr uint8_t I2C_ADDR_DFR0991 = 0x2A; // Default DFR0991 address
 
 // --- PCF8574 Bit Assignments (Active-LOW tactile switches to GND) ---
-constexpr uint8_t PCF_BIT_S1   = 0; // P0: Softkey 1 / Quiz A
-constexpr uint8_t PCF_BIT_S2   = 1; // P1: Softkey 2 / Quiz B
-constexpr uint8_t PCF_BIT_S3   = 2; // P2: Softkey 3 / Quiz C
-constexpr uint8_t PCF_BIT_S4   = 3; // P3: Softkey 4 / Quiz D
+// Physical bezel wiring: P0 is closest to EC11 knob, P3 is closest to PTT button.
+// In Portrait (controls on bottom, EC11 on left):  P0=S1, P1=S2, P2=S3, P3=S4 (left-to-right).
+// In Landscape (controls on right, PTT on top):    P3=S1, P2=S2, P1=S3, P0=S4 (top-to-bottom).
+// TabletApp flips softkeys automatically whenever a Landscape frame is displayed!
+constexpr uint8_t PCF_BIT_S1   = 0; // P0: EC11-side (Portrait S1 / Landscape S4)
+constexpr uint8_t PCF_BIT_S2   = 1; // P1: 2nd from EC11 (Portrait S2 / Landscape S3)
+constexpr uint8_t PCF_BIT_S3   = 2; // P2: 3rd from EC11 (Portrait S3 / Landscape S2)
+constexpr uint8_t PCF_BIT_S4   = 3; // P3: PTT-side (Portrait S4 / Landscape S1)
 constexpr uint8_t PCF_BIT_HOME = 4; // P4: HOME / BACK / Rotate
 
 // --- Fermion EC11 Rotary Encoder ---

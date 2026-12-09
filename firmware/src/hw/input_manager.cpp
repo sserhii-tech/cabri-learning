@@ -2,6 +2,7 @@
 
 #include <Wire.h>
 #include <driver/gpio.h>
+#include <driver/rtc_io.h>
 #include <esp_sleep.h>
 
 #include "pins.h"
@@ -27,6 +28,10 @@ void IRAM_ATTR ec11IsrHandler() {
 } // namespace
 
 bool InputManager::begin() {
+  // Release wake pins from RTC GPIO domain after waking from deep sleep
+  rtc_gpio_deinit(static_cast<gpio_num_t>(EC11_SW));
+  rtc_gpio_deinit(static_cast<gpio_num_t>(PCF_INT));
+
   pinMode(EC11_A, INPUT_PULLUP);
   pinMode(EC11_B, INPUT_PULLUP);
   pinMode(EC11_SW, INPUT_PULLUP);
@@ -158,13 +163,59 @@ int InputManager::readBatteryPercent() const {
 
 void InputManager::prepareForDeepSleep() {
   setPttLed(PttLedState::OFF);
+
+  // Wait up to 2 s for user to release HOME / S1-S4 / EC11_SW before arming LOW-level wake
+  uint32_t waitStart = millis();
+  while (millis() - waitStart < 2000) {
+    bool ec11Released = (digitalRead(EC11_SW) == HIGH);
+    bool pcfReleased = true;
+    if (pcfOk_) {
+      uint8_t state = 0xFF;
+      if (pcfRead(state)) {
+        pcfReleased = ((state & 0x1F) == 0x1F); // P0..P4 all HIGH (released)
+      }
+    }
+    if (ec11Released && pcfReleased) break;
+    delay(25);
+  }
+  delay(40); // Let button contacts finish bouncing
+
   if (pcfOk_) {
-    // Clear any latched PCF8574 interrupt before arming ext1 wake
+    // Clear any latched PCF8574 open-drain INT before arming ext1 wake
     uint8_t dummy = 0xFF;
     pcfWrite(0xFF);
     pcfRead(dummy);
   }
-  esp_sleep_enable_ext1_wakeup(WAKE_EXT1_PIN_MASK, ESP_EXT1_WAKEUP_ANY_LOW);
+
+  // CRITICAL for ESP32-S3 deep sleep: keep RTC peripheral domain powered so internal
+  // RTC pull-ups hold EC11_SW (IO6) and open-drain PCF_INT (IO7) firmly HIGH!
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+
+  uint64_t wakeMask = 0;
+  auto armRtcWakePin = [&](int pin) {
+    gpio_num_t g = static_cast<gpio_num_t>(pin);
+    rtc_gpio_init(g);
+    rtc_gpio_set_direction(g, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pulldown_dis(g);
+    rtc_gpio_pullup_en(g);
+    delay(5);
+    if (rtc_gpio_get_level(g) == 1) {
+      wakeMask |= (1ULL << pin);
+    } else {
+      Serial.printf("[SLEEP] Warning: IO%d still LOW before sleep, skipping wake mask\n", pin);
+    }
+  };
+
+  armRtcWakePin(EC11_SW);
+  if (pcfOk_) {
+    armRtcWakePin(PCF_INT);
+  }
+
+  Serial.printf("[SLEEP] Armed ext1 ANY_LOW wake mask=0x%llX (EC11=IO%d, PCF_INT=IO%d)\n",
+                static_cast<unsigned long long>(wakeMask), EC11_SW, PCF_INT);
+  if (wakeMask != 0) {
+    esp_sleep_enable_ext1_wakeup(wakeMask, ESP_EXT1_WAKEUP_ANY_LOW);
+  }
 }
 
 void InputManager::poll() {

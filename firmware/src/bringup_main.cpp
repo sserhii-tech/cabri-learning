@@ -782,20 +782,21 @@ static void pollPcfKeys() {
     return false;
   };
 
-  if (checkBit(PCF_BIT_S1, "S1")) {
+  // Bring-up dashboard renders in Landscape (top-to-bottom on right bezel: P3=S1 .. P0=S4)
+  if (checkBit(PCF_BIT_S4, "S1")) {
     diag.lastEvent = "S1 pressed -> Speaker sweep";
     playSweepTest();
     renderPartialEventBanner();
-  } else if (checkBit(PCF_BIT_S2, "S2")) {
+  } else if (checkBit(PCF_BIT_S3, "S2")) {
     diag.lastEvent = "S2 pressed -> Re-scan";
     scanI2C();
     scanWiFiAntenna();
     readBatteryVoltage();
     renderBringupScreen();
-  } else if (checkBit(PCF_BIT_S3, "S3")) {
+  } else if (checkBit(PCF_BIT_S2, "S3")) {
     diag.lastEvent = "S3 Partial Refresh OK";
     renderPartialEventBanner();
-  } else if (checkBit(PCF_BIT_S4, "S4")) {
+  } else if (checkBit(PCF_BIT_S1, "S4")) {
     enterDeepSleepTest();
   } else if (checkBit(PCF_BIT_HOME, "HOME")) {
     static constexpr uint8_t COLORS[6][3] = {

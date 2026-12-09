@@ -115,6 +115,7 @@ class TabletApp {
   AppScreen screen_ = AppScreen::HOME;
   AppScreen prevScreen_ = AppScreen::HOME;
   bool online_ = false;
+  bool currentFrameIsLandscape_ = false;
   uint32_t lastActivityMs_ = 0;
 
   // Navigation cursors & paging
