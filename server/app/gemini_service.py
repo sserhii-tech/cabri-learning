@@ -225,12 +225,29 @@ class GeminiCoachService:
         tts_model: str,
         allow_mock: bool = True,
         client: httpx.AsyncClient | None = None,
+        fast_model: str | None = None,
     ):
         self.api_key = api_key
         self.model = model
+        self.fast_model = (fast_model or "").strip() or model
         self.tts_model = tts_model
         self.allow_mock = allow_mock
         self._client = client
+
+    @staticmethod
+    def _build_rt_system_prompt(weather: EhleWeather | None = None) -> str:
+        """Lean, low-latency system prompt for interactive EHLE RT drills."""
+        base = (
+            "You are an EASA/Dutch ATC controller and encouraging helicopter flight instructor at "
+            "Lelystad Airport (EHLE) training a PPL(H) student flying Guimbal Cabri G2 PH-HCC "
+            "(Papa Hotel Hotel Charlie Charlie). EHLE keeps helicopter circuits on the south side "
+            "(RWY 05 Left-Hand, RWY 23 Right-Hand, 500 ft AMSL). "
+            "Keep your entire reply crisp and under 90 words total so it reads fast on an e-ink "
+            "kneeboard and synthesizes quickly to speech."
+        )
+        if weather is not None:
+            base += f"\n\nLive EHLE METAR:\n{_format_ehle_weather(weather)}"
+        return base
 
     def _build_system_prompt(
         self,
@@ -333,6 +350,7 @@ class GeminiCoachService:
         latest_flight: MsfsFlightDebrief | None = None,
         mission_eval: MissionEvaluation | None = None,
         weather: EhleWeather | None = None,
+        avoid_concepts: list[str] | None = None,
     ) -> QuizData:
         if not self.api_key and self.allow_mock:
             return _mock_quiz(progress.next_day, count)
@@ -340,13 +358,20 @@ class GeminiCoachService:
         sys_prompt = self._build_system_prompt(
             instructions, progress, latest_flight=latest_flight, mission_eval=mission_eval, weather=weather
         )
-        prompt = f"quiz me: {count} questions"
+        diversity_note = ""
+        if avoid_concepts:
+            sample = "; ".join(avoid_concepts[:24])
+            diversity_note = (
+                f" Avoid repeating these already-queued concepts unless reinforcing a weak spot: {sample}."
+            )
+        prompt = f"quiz me: {count} questions.{diversity_note}"
         last_err: Exception | None = None
         for attempt in range(2):
             if attempt == 1:
                 prompt = (
-                    f"quiz me: {count} questions. Return ONLY valid JSON wrapped in <quiz_json>...</quiz_json> "
-                    "with keys topic and questions[{id,stem,options:{A,B,C,D},correct,explanation,concept}]."
+                    f"quiz me: {count} questions.{diversity_note} Return ONLY valid JSON wrapped in "
+                    "<quiz_json>...</quiz_json> with keys topic and "
+                    "questions[{id,stem,options:{A,B,C,D},correct,explanation,concept}]."
                 )
             data = await self._call_gemini([{"text": prompt}], sys_prompt)
             try:
@@ -452,11 +477,19 @@ class GeminiCoachService:
                 {"text": mode_hint},
                 {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav_bytes).decode("ascii")}},
             ]
+        if mode == "rt_drill":
+            system_text = self._build_rt_system_prompt(weather)
+            gen_cfg = {"maxOutputTokens": 320}
+        else:
+            system_text = self._build_system_prompt(
+                instructions, progress, latest_flight=latest_flight, mission_eval=mission_eval, weather=weather
+            )
+            gen_cfg = {"maxOutputTokens": 480}
         data = await self._call_gemini(
             parts,
-            self._build_system_prompt(
-                instructions, progress, latest_flight=latest_flight, mission_eval=mission_eval, weather=weather
-            ),
+            system_text,
+            model_override=self.fast_model,
+            extra_gen_config=gen_cfg,
         )
         text = self._extract_text(data)
         return text, paginate_markdown(text)

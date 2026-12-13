@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     device_token: str = "dev-token"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-4-hydrogen"
+    gemini_fast_model: str = "gemini-3.8-flash"
     gemini_tts_model: str = "gemini-2.5-flash-preview-tts"
     github_repo: str = "yaroslawaalice-W/cabri-g2-coach"
     github_token: str = ""
@@ -16,6 +17,12 @@ class Settings(BaseSettings):
     data_dir: Path = Path("./data")
     port: int = 8742
     allow_mock_ai: bool = True
+    prefetch_enabled: bool = True
+    prefetch_lesson_count: int = 3
+    prefetch_quiz_count: int = 5
+    prefetch_quiz_questions: int = 10
+    prefetch_morning_hour: int = 6
+    prefetch_rt_audio: bool = True
 
 
 @lru_cache

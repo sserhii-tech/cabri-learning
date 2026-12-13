@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 import hmac
 import io
 import logging
@@ -41,6 +42,8 @@ from app.models import (
 )
 from app.msfs_store import MsfsFlightStore
 from app.offline_packer import OfflinePacker
+from app.prefetch_manager import PrefetchManager
+from app.prefetch_store import StaticAudioCache, compute_context_signature
 from app.profiles import ProfileStore
 from app.renderer import EinkRenderer
 from app.rt_drills import get_rt_drill, list_rt_drills
@@ -70,7 +73,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
 
-    app = FastAPI(title="Cabri G2 E-Ink Bridge", version="0.2.0")
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        prefetch_mgr.start_background_scheduler()
+        try:
+            yield
+        finally:
+            await prefetch_mgr.stop()
+
+    app = FastAPI(title="Cabri G2 E-Ink Bridge", version="0.2.0", lifespan=_lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origin_regex=r"^(https?://(localhost|127\.0\.0\.1)(:\d+)?|null)$",
@@ -84,7 +95,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     profile_store = ProfileStore(cfg.data_dir, default_github_repo=cfg.github_repo)
     upstream = UpstreamSyncService(cfg.github_repo, cfg.data_dir)
     weather_svc = EhleWeatherService(cfg.data_dir, cfg.ehle_metar_cache_seconds)
-    gemini = GeminiCoachService(cfg.gemini_api_key, cfg.gemini_model, cfg.gemini_tts_model, cfg.allow_mock_ai)
+    gemini = GeminiCoachService(
+        cfg.gemini_api_key,
+        cfg.gemini_model,
+        cfg.gemini_tts_model,
+        cfg.allow_mock_ai,
+        fast_model=cfg.gemini_fast_model,
+    )
+    audio_cache = StaticAudioCache(cfg.data_dir / "audio_cache")
 
     state: dict = {
         "lessons": {},      # profile_id -> LessonData
@@ -96,12 +114,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     logger = logging.getLogger("cabri_bridge")
 
-    def _start_tts_background(audio_id: str, spoken_text: str) -> None:
-        """Synthesize TTS in the background so /api/v1/voice/ptt returns the text reply immediately."""
+    def _start_tts_background(audio_id: str, spoken_text: str, *, persist: bool = False) -> None:
+        """Synthesize TTS in the background so endpoints return immediately."""
         async def _run() -> None:
             try:
                 pcm = await gemini.synthesize_pcm16(spoken_text)
                 state["audio_clips"][audio_id] = pcm
+                if persist:
+                    audio_cache.put(audio_id, pcm)
             except Exception as exc:  # pragma: no cover - defensive guard for external API failure
                 logger.warning("Background TTS failed for %s: %s", audio_id, exc)
             finally:
@@ -176,6 +196,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         progress = await _github_for(prof).pull_progress(fallback)
         return progress, instructions
 
+    prefetch_mgr = PrefetchManager(
+        profile_store=profile_store,
+        weather_svc=weather_svc,
+        gemini=gemini,
+        audio_cache=audio_cache,
+        get_context=_get_context,
+        enabled=cfg.prefetch_enabled,
+        lesson_count=cfg.prefetch_lesson_count,
+        quiz_count=cfg.prefetch_quiz_count,
+        quiz_questions=cfg.prefetch_quiz_questions,
+        morning_hour=cfg.prefetch_morning_hour,
+        prefetch_rt_audio=cfg.prefetch_rt_audio,
+    )
+    app.state.prefetch_manager = prefetch_mgr
+
     def _frame_response(
         img,
         orientation: Orientation,
@@ -223,6 +258,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "msfs_flight_count": flight_store.count(),
             "latest_msfs_score": latest_flight.overall_score if latest_flight else None,
             "active_mission_id": active_mission_id,
+            "prefetch": {
+                "enabled": cfg.prefetch_enabled,
+                "fast_model": gemini.fast_model,
+                **prefetch_mgr.store_for(prof.id).status_summary(),
+            },
+        }
+
+    @app.post("/api/v1/prefetch/warm", dependencies=[Depends(require_token)])
+    async def prefetch_warm(
+        sync: bool = Query(default=False),
+        include_audio: bool = Query(default=True),
+        prof: ProfileConfig = Depends(resolve_profile),
+    ):
+        if sync:
+            result = await prefetch_mgr.refresh_profile(prof.id, include_audio=include_audio)
+            return {"ok": True, "mode": "sync", **result}
+        scheduled = prefetch_mgr.schedule_profile_refresh(
+            prof.id,
+            reason="manual_warm",
+            include_audio=include_audio,
+            force=True,
+        )
+        return {
+            "ok": True,
+            "mode": "background",
+            "scheduled": scheduled,
+            "profile_id": prof.id,
+            "status": prefetch_mgr.store_for(prof.id).status_summary(),
         }
 
     @app.get("/api/v1/profiles", dependencies=[Depends(require_token)])
@@ -264,15 +327,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             fresh = profile_store.reset_profile_progress(profile_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        state["lessons"].pop(profile_id.strip().lower(), None)
-        return {"ok": True, "profile_id": profile_id.strip().lower(), "next_day": fresh.next_day}
+        pid = profile_id.strip().lower()
+        state["lessons"].pop(pid, None)
+        prefetch_mgr.store_for(pid).clear()
+        return {"ok": True, "profile_id": pid, "next_day": fresh.next_day}
 
     @app.post("/api/v1/lesson/prepare", dependencies=[Depends(require_token)])
     async def lesson_prepare(req: LessonPrepareRequest, prof: ProfileConfig = Depends(resolve_profile)):
         progress, instructions = await _get_context(prof)
+        pstore = prefetch_mgr.store_for(prof.id)
         cached: LessonData | None = state["lessons"].get(prof.id)
         if not req.force_refresh and cached and cached.day == progress.next_day:
+            prefetch_mgr.schedule_profile_refresh(prof.id, reason="lesson_prepare_hit")
             return {"day": cached.day, "title": cached.title, "pages": len(cached.pages), "cached": True}
+        if not req.force_refresh:
+            disk_lesson = pstore.get_lesson(progress.next_day)
+            if disk_lesson is not None:
+                state["lessons"][prof.id] = disk_lesson
+                prefetch_mgr.schedule_profile_refresh(prof.id, reason="lesson_disk_hit")
+                return {
+                    "day": disk_lesson.day,
+                    "title": disk_lesson.title,
+                    "pages": len(disk_lesson.pages),
+                    "cached": True,
+                }
         wx = await weather_svc.get_weather()
         latest_flight = _msfs_for(prof).get_latest()
         mission_eval = _missions_for(prof).get_evaluation(latest_flight.session_id) if latest_flight else None
@@ -280,6 +358,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             progress, instructions, latest_flight=latest_flight, mission_eval=mission_eval, weather=wx
         )
         state["lessons"][prof.id] = lesson
+        ctx_sig = compute_context_signature(
+            progress,
+            latest_flight_id=latest_flight.session_id if latest_flight else None,
+            rwy=wx.active_rwy,
+        )
+        pstore.save_lesson(lesson, context_sig=ctx_sig, stale=False)
+        prefetch_mgr.schedule_profile_refresh(prof.id, reason="lesson_prepare_miss")
         return {"day": lesson.day, "title": lesson.title, "pages": len(lesson.pages), "cached": False}
 
     @app.post("/api/v1/lesson/complete", dependencies=[Depends(require_token)])
@@ -293,23 +378,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         merged, synced = await _github_for(prof).push_progress(updated)
         state["lessons"].pop(prof.id, None)
+        pstore = prefetch_mgr.store_for(prof.id)
+        pstore.prune_lessons(min_day=merged.next_day)
+        prefetch_mgr.schedule_profile_refresh(prof.id, reason="lesson_complete")
         return {"ok": True, "next_day": merged.next_day, "synced_github": synced}
 
     @app.post("/api/v1/quiz/generate", dependencies=[Depends(require_token)])
     async def quiz_generate(req: QuizGenerateRequest, prof: ProfileConfig = Depends(resolve_profile)):
-        progress, instructions = await _get_context(prof)
-        wx = await weather_svc.get_weather()
-        latest_flight = _msfs_for(prof).get_latest()
-        mission_eval = _missions_for(prof).get_evaluation(latest_flight.session_id) if latest_flight else None
-        quiz = await gemini.generate_quiz(
-            progress, instructions, count=req.count, latest_flight=latest_flight, mission_eval=mission_eval, weather=wx
-        )
+        pstore = prefetch_mgr.store_for(prof.id)
+        queued = pstore.pop_quiz(req.count)
+        was_cached = queued is not None
+        if queued is not None:
+            quiz = queued
+            prefetch_mgr.schedule_profile_refresh(prof.id, reason="quiz_pop")
+        else:
+            progress, instructions = await _get_context(prof)
+            wx = await weather_svc.get_weather()
+            latest_flight = _msfs_for(prof).get_latest()
+            mission_eval = _missions_for(prof).get_evaluation(latest_flight.session_id) if latest_flight else None
+            quiz = await gemini.generate_quiz(
+                progress,
+                instructions,
+                count=req.count,
+                latest_flight=latest_flight,
+                mission_eval=mission_eval,
+                weather=wx,
+            )
+            prefetch_mgr.schedule_profile_refresh(prof.id, reason="quiz_miss")
         quiz_id = uuid.uuid4().hex[:10]
         state["quizzes"][quiz_id] = quiz
         return {
             "quiz_id": quiz_id,
             "topic": quiz.topic,
             "question_count": len(quiz.questions),
+            "cached": was_cached,
             "questions": [{"id": q.id, "correct": q.correct, "concept": q.concept} for q in quiz.questions],
         }
 
@@ -322,10 +424,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         q = quiz.questions[q_idx]
         picked = (chosen or q.correct).upper()
         audio_id = f"quiz_{quiz_id}_{q_idx}_{picked}"
-        if audio_id not in state["audio_clips"]:
+        if audio_id not in state["audio_clips"] and audio_id not in state["audio_tasks"]:
             verdict = "Correct." if picked == q.correct else f"Incorrect. The correct answer is {q.correct}."
             spoken = f"{verdict} {q.explanation}"
-            state["audio_clips"][audio_id] = await gemini.synthesize_pcm16(spoken)
+            _start_tts_background(audio_id, spoken)
         return {"audio_id": audio_id}
 
     @app.post("/api/v1/quiz/submit", dependencies=[Depends(require_token)])
@@ -338,6 +440,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             }
         )
         merged, synced = await _github_for(prof).push_progress(updated)
+        pstore = prefetch_mgr.store_for(prof.id)
+        pstore.mark_quizzes_stale()
+        if req.missed_concepts:
+            pstore.mark_lessons_stale(merged.next_day + 1)
+        prefetch_mgr.schedule_profile_refresh(prof.id, reason="quiz_submit")
         return {"ok": True, "synced_github": synced, "weak_spots_count": len(merged.weak_spots_to_drill)}
 
     @app.get("/api/v1/missions", dependencies=[Depends(require_token)])
@@ -445,6 +552,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         update={"weak_spots_to_drill": [*progress.weak_spots_to_drill, *new_spots]}
                     )
                     _, synced_github = await _github_for(prof).push_progress(updated)
+                    pstore = prefetch_mgr.store_for(prof.id)
+                    pstore.mark_quizzes_stale()
+                    pstore.mark_lessons_stale(updated.next_day + 1)
+                    prefetch_mgr.schedule_profile_refresh(prof.id, reason="msfs_debrief")
 
         response: dict = {
             "ok": True,
@@ -655,8 +766,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         idx = max(0, min(stage_idx, len(drills) - 1))
         stage = drills[idx]
         audio_id = f"rt_ex_{stage.id}_{wx.active_rwy}_{wx.qnh_hpa}"
-        if audio_id not in state["audio_clips"] and audio_id not in state["audio_tasks"]:
-            _start_tts_background(audio_id, stage.example_call)
+        if audio_id not in state["audio_clips"] and not audio_cache.has(audio_id) and audio_id not in state["audio_tasks"]:
+            _start_tts_background(audio_id, stage.example_call, persist=True)
         return {"audio_id": audio_id, "drill_id": stage.id, "example_call": stage.example_call}
 
     @app.get("/api/v1/ehle/atis", dependencies=[Depends(require_token)])
@@ -665,8 +776,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         audio_id = ""
         if include_audio:
             audio_id = f"atis_{wx.observed_utc}"
-            if force_refresh or audio_id not in state["audio_clips"]:
-                state["audio_clips"][audio_id] = await gemini.synthesize_pcm16(wx.atis_script)
+            cached_pcm = None if force_refresh else (state["audio_clips"].get(audio_id) or audio_cache.get(audio_id))
+            if cached_pcm is not None:
+                state["audio_clips"][audio_id] = cached_pcm
+            else:
+                pcm = await gemini.synthesize_pcm16(wx.atis_script)
+                state["audio_clips"][audio_id] = pcm
+                audio_cache.put(audio_id, pcm)
         return {**wx.model_dump(), "audio_id": audio_id}
 
     @app.get("/api/v1/checklists", dependencies=[Depends(require_token)])
@@ -697,6 +813,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if task is not None:
             await task
         pcm = state["audio_clips"].get(audio_id)
+        if pcm is None:
+            pcm = audio_cache.get(audio_id)
+            if pcm is not None:
+                state["audio_clips"][audio_id] = pcm
         if pcm is None:
             raise HTTPException(status_code=404, detail="Audio clip not found")
         return Response(content=pcm, media_type="application/octet-stream")
@@ -781,13 +901,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if screen_id == "lesson":
             lesson: LessonData | None = state["lessons"].get(prof.id)
             if lesson is None or lesson.day != progress.next_day:
-                latest_flight = _msfs_for(prof).get_latest()
-                mission_eval = (
-                    _missions_for(prof).get_evaluation(latest_flight.session_id) if latest_flight else None
-                )
-                lesson = await gemini.generate_lesson(
-                    progress, instructions, latest_flight=latest_flight, mission_eval=mission_eval, weather=wx
-                )
+                pstore = prefetch_mgr.store_for(prof.id)
+                lesson = pstore.get_lesson(progress.next_day)
+                if lesson is None:
+                    latest_flight = _msfs_for(prof).get_latest()
+                    mission_eval = (
+                        _missions_for(prof).get_evaluation(latest_flight.session_id) if latest_flight else None
+                    )
+                    lesson = await gemini.generate_lesson(
+                        progress, instructions, latest_flight=latest_flight, mission_eval=mission_eval, weather=wx
+                    )
+                    pstore.save_lesson(lesson, stale=False)
                 state["lessons"][prof.id] = lesson
             return renderer.render_lesson_page(lesson, page, orientation), orientation, "1bit", len(lesson.pages), ""
         if screen_id == "quiz_q":
