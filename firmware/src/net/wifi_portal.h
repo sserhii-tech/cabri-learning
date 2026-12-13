@@ -11,8 +11,12 @@ class WifiPortal {
   static constexpr const char* AP_SSID = "Cabri-G2-Setup";
   static constexpr const char* AP_PASS = "cabrig2g2";
 
-  // Try connecting to saved 2.4 GHz Wi-Fi networks (fast-connect last-used first, then scan).
+  // Scan all 2.4 GHz channels and connect to the strongest matching saved SSID/BSSID.
   bool connectSaved(TabletConfig& cfg, ConfigStore& store, uint32_t timeoutMs = 4500);
+  // Check whether current connection dropped or a significantly stronger AP (+12 dBm) is available;
+  // returns true if switched/reconnected to a better AP.
+  bool checkAndRoam(TabletConfig& cfg, ConfigStore& store, int32_t weakRssiThreshold = -75,
+                    int32_t minImprovementDb = 12);
   bool isConnected() const;
   String connectedSsid() const;
   String localIp() const;

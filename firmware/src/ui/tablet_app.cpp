@@ -251,6 +251,33 @@ void TabletApp::loop() {
     }
   }
 
+  // Periodic Wi-Fi failover & multi-AP roaming check every 15s (skipped during Portal, PTT, or active Live Radio)
+  static uint32_t lastWifiCheckMs = 0;
+  if (screen_ != AppScreen::PORTAL && !cfg_.wifiNets.empty() && !input_.isPttHeld() &&
+      !liveRadio_.isReady() && (millis() - lastWifiCheckMs) >= 15000) {
+    lastWifiCheckMs = millis();
+    bool wasOnline = online_;
+    if (wifi_.checkAndRoam(cfg_, store_)) {
+      online_ = wifi_.isConnected();
+      if (online_) {
+        DebugLog::logf("[NET] Switched AP -> %s (%s, RSSI %d dBm)",
+                       wifi_.connectedSsid().c_str(), wifi_.localIp().c_str(), WiFi.RSSI());
+        input_.setPttLed(PttLedState::READY_DIM_GREEN);
+        if (!wasOnline) {
+          startDebugServer();
+          bridge_.flushOfflineQueue(cfg_);
+          renderCurrentScreen(false);
+        }
+      }
+    } else {
+      online_ = wifi_.isConnected();
+      if (wasOnline && !online_) {
+        DebugLog::logf("[NET] Offline (no saved AP reachable)");
+        input_.setPttLed(PttLedState::OFF);
+      }
+    }
+  }
+
   // Periodic battery watchdog every 30s
   static uint32_t lastBattCheckMs = 0;
   if (millis() - lastBattCheckMs > 30000) {

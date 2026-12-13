@@ -2,53 +2,165 @@
 
 #include <Update.h>
 #include <WiFi.h>
+#include <algorithm>
+#include <vector>
 
-static bool trySingleSsid(const String& ssid, const String& pass, uint32_t timeoutMs) {
+#include "net/debug_server.h"
+
+namespace {
+
+struct ApCandidate {
+  int cfgIdx = -1;
+  int32_t rssi = -127;
+  int32_t channel = 0;
+  uint8_t bssid[6] = {0};
+  bool hasBssid = false;
+};
+
+bool sameBssid(const uint8_t* a, const uint8_t* b) {
+  if (!a || !b) return false;
+  return memcmp(a, b, 6) == 0;
+}
+
+bool tryConnectBssid(const String& ssid, const String& pass, int32_t channel,
+                     const uint8_t* bssid, uint32_t timeoutMs) {
   if (ssid.isEmpty()) return false;
-  WiFi.begin(ssid.c_str(), pass.c_str());
+  WiFi.disconnect(false, false);
+  delay(80);
+  if (bssid != nullptr && channel > 0) {
+    WiFi.begin(ssid.c_str(), pass.c_str(), channel, bssid, true);
+  } else {
+    WiFi.begin(ssid.c_str(), pass.c_str());
+  }
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && (millis() - t0 < timeoutMs)) {
-    delay(80);
+    delay(60);
   }
   return WiFi.status() == WL_CONNECTED;
 }
+
+std::vector<ApCandidate> scanSavedCandidates(const TabletConfig& cfg) {
+  std::vector<ApCandidate> out;
+  int n = WiFi.scanNetworks(false, false, false, 180);
+  if (n <= 0) {
+    WiFi.scanDelete();
+    return out;
+  }
+  for (int i = 0; i < n; ++i) {
+    String found = WiFi.SSID(i);
+    if (found.isEmpty()) continue;
+    int32_t rssi = WiFi.RSSI(i);
+    int32_t ch = WiFi.channel(i);
+    const uint8_t* bssidPtr = WiFi.BSSID(i);
+    for (size_t s = 0; s < cfg.wifiNets.size(); ++s) {
+      if (cfg.wifiNets[s].ssid == found) {
+        ApCandidate cand;
+        cand.cfgIdx = static_cast<int>(s);
+        cand.rssi = rssi;
+        cand.channel = ch;
+        if (bssidPtr != nullptr) {
+          memcpy(cand.bssid, bssidPtr, 6);
+          cand.hasBssid = true;
+        }
+        out.push_back(cand);
+        break;
+      }
+    }
+  }
+  WiFi.scanDelete();
+  std::sort(out.begin(), out.end(), [](const ApCandidate& a, const ApCandidate& b) {
+    return a.rssi > b.rssi;
+  });
+  return out;
+}
+
+} // namespace
 
 bool WifiPortal::connectSaved(TabletConfig& cfg, ConfigStore& store, uint32_t timeoutMs) {
   if (cfg.wifiNets.empty()) return false;
 
   WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(true);
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(false, false);
+  delay(100);
 
-  // 1. Fast-connect to last-used SSID first (~1-2 s)
+  // 1. Scan all 2.4 GHz channels first so we pick the strongest AP (both across multiple saved
+  //    SSIDs AND across multiple BSSIDs of the same SSID in a multi-AP/mesh house).
+  auto candidates = scanSavedCandidates(cfg);
+  for (const auto& c : candidates) {
+    const auto& net = cfg.wifiNets[c.cfgIdx];
+    DebugLog::logf("[NET] Trying '%s' ch=%ld RSSI=%ld dBm",
+                   net.ssid.c_str(), static_cast<long>(c.channel), static_cast<long>(c.rssi));
+    if (tryConnectBssid(net.ssid, net.pass, c.channel, c.hasBssid ? c.bssid : nullptr, timeoutMs)) {
+      WiFi.setAutoReconnect(true);
+      if (cfg.lastWifiIdx != c.cfgIdx) {
+        cfg.lastWifiIdx = c.cfgIdx;
+        store.save(cfg);
+      }
+      return true;
+    }
+  }
+
+  // 2. Fallback for hidden / slow-beacon SSIDs (e.g. phone hotspot): try each saved SSID directly
   int last = constrain(cfg.lastWifiIdx, 0, static_cast<int>(cfg.wifiNets.size()) - 1);
-  if (trySingleSsid(cfg.wifiNets[last].ssid, cfg.wifiNets[last].pass, min<uint32_t>(timeoutMs, 3500))) {
+  for (size_t offset = 0; offset < cfg.wifiNets.size(); ++offset) {
+    int idx = (last + static_cast<int>(offset)) % static_cast<int>(cfg.wifiNets.size());
+    const auto& net = cfg.wifiNets[idx];
+    if (tryConnectBssid(net.ssid, net.pass, 0, nullptr, min<uint32_t>(timeoutMs, 4000))) {
+      WiFi.setAutoReconnect(true);
+      if (cfg.lastWifiIdx != idx) {
+        cfg.lastWifiIdx = idx;
+        store.save(cfg);
+      }
+      return true;
+    }
+  }
+
+  WiFi.setAutoReconnect(true);
+  return false;
+}
+
+bool WifiPortal::checkAndRoam(TabletConfig& cfg, ConfigStore& store, int32_t weakRssiThreshold,
+                              int32_t minImprovementDb) {
+  if (cfg.wifiNets.empty() || portalActive_) return false;
+
+  // Case 1: Connection dropped completely -> immediately fail over to strongest available saved AP
+  if (WiFi.status() != WL_CONNECTED) {
+    DebugLog::logf("[NET] Wi-Fi lost — scanning for available saved AP...");
+    return connectSaved(cfg, store, 4500);
+  }
+
+  // Case 2: Connected, but weak signal -> scan for a significantly stronger AP (same or other saved SSID)
+  int32_t curRssi = WiFi.RSSI();
+  if (curRssi >= weakRssiThreshold) return false;
+
+  const uint8_t* curBssid = WiFi.BSSID();
+  auto candidates = scanSavedCandidates(cfg);
+  if (candidates.empty()) return false;
+
+  const auto& best = candidates.front();
+  bool isDifferentAp = !best.hasBssid || !sameBssid(best.bssid, curBssid);
+  if (!isDifferentAp || best.rssi < curRssi + minImprovementDb) {
+    return false;
+  }
+
+  const auto& targetNet = cfg.wifiNets[best.cfgIdx];
+  DebugLog::logf("[NET] Roaming from %ld dBm -> '%s' ch=%ld (%ld dBm)",
+                 static_cast<long>(curRssi), targetNet.ssid.c_str(),
+                 static_cast<long>(best.channel), static_cast<long>(best.rssi));
+  WiFi.setAutoReconnect(false);
+  if (tryConnectBssid(targetNet.ssid, targetNet.pass, best.channel,
+                      best.hasBssid ? best.bssid : nullptr, 4500)) {
+    WiFi.setAutoReconnect(true);
+    if (cfg.lastWifiIdx != best.cfgIdx) {
+      cfg.lastWifiIdx = best.cfgIdx;
+      store.save(cfg);
+    }
     return true;
   }
-
-  // 2. If more than 1 saved network, scan 2.4 GHz and connect to strongest matching saved SSID
-  if (cfg.wifiNets.size() > 1) {
-    int n = WiFi.scanNetworks(false, false, false, 160);
-    int bestIdx = -1;
-    int32_t bestRssi = -127;
-    for (int i = 0; i < n; ++i) {
-      String found = WiFi.SSID(i);
-      int32_t rssi = WiFi.RSSI(i);
-      for (size_t s = 0; s < cfg.wifiNets.size(); ++s) {
-        if (cfg.wifiNets[s].ssid == found && rssi > bestRssi) {
-          bestRssi = rssi;
-          bestIdx = static_cast<int>(s);
-        }
-      }
-    }
-    WiFi.scanDelete();
-    if (bestIdx >= 0 && bestIdx != last) {
-      if (trySingleSsid(cfg.wifiNets[bestIdx].ssid, cfg.wifiNets[bestIdx].pass, timeoutMs)) {
-        cfg.lastWifiIdx = bestIdx;
-        store.save(cfg);
-        return true;
-      }
-    }
-  }
+  WiFi.setAutoReconnect(true);
   return false;
 }
 
@@ -99,8 +211,16 @@ String WifiPortal::buildHtmlPage() {
   h += F("</select><label>Or Type SSID Manually</label><input name='ssid_man' value='");
   h += htmlEscape(curSsid);
   h += F("' placeholder='Home-WiFi-2.4G'><label>Wi-Fi Password</label>"
-         "<input name='wifi_pass' type='password' placeholder='Leave blank to keep saved password'>"
-         "<h3 style='margin-top:18px'>2. Cabri Bridge &amp; MSFS Live Coach</h3>"
+         "<input name='wifi_pass' type='password' placeholder='Leave blank to keep saved password'>");
+  if (cfg_ && !cfg_->wifiNets.empty()) {
+    h += F("<div class='hint'>Saved APs (auto-roams to strongest): ");
+    for (size_t i = 0; i < cfg_->wifiNets.size(); ++i) {
+      if (i > 0) h += ", ";
+      h += htmlEscape(cfg_->wifiNets[i].ssid);
+    }
+    h += F("</div>");
+  }
+  h += F("<h3 style='margin-top:18px'>2. Cabri Bridge &amp; MSFS Live Coach</h3>"
          "<label>Bridge URL (Synology)</label><input name='bridge_url' value='");
   h += htmlEscape(cfg_ ? cfg_->bridgeUrl : "");
   h += F("'><label>Device Bearer Token</label><input name='dev_token' value='");
