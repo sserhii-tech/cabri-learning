@@ -282,11 +282,19 @@ void AudioEngine::writeWavHeader(uint8_t* dst, uint32_t pcmBytes, uint32_t sampl
 }
 
 size_t AudioEngine::recordWavToPsram(std::function<bool()> shouldContinue, float& outDurationSec) {
+  return recordPcmStream(std::move(shouldContinue), nullptr, outDurationSec);
+}
+
+size_t AudioEngine::recordPcmStream(std::function<bool()> shouldContinue,
+                                    std::function<void(const int16_t*, size_t)> onChunk,
+                                    float& outDurationSec) {
   outDurationSec = 0.0f;
   if (!micOk_ || rxChan_ == nullptr || wavBuf_ == nullptr) return 0;
 
   int16_t* pcmOut = reinterpret_cast<int16_t*>(wavBuf_ + WAV_HEADER_BYTES);
   int32_t rawBuf[256];
+  int16_t streamBuf[1024]; // 64 ms @ 16 kHz (2,048 bytes)
+  size_t streamFill = 0;
 
   // Discard ~60 ms while ICS-43434 wakes up
   for (int i = 0; i < 4; ++i) {
@@ -309,8 +317,19 @@ size_t AudioEngine::recordWavToPsram(std::function<bool()> shouldContinue, float
       float y = x - dcPrevX + 0.995f * dcPrevY;
       dcPrevX = x;
       dcPrevY = y;
-      pcmOut[recorded++] = static_cast<int16_t>(constrain(static_cast<int32_t>(y), -32767, 32767));
+      int16_t s = static_cast<int16_t>(constrain(static_cast<int32_t>(y), -32767, 32767));
+      pcmOut[recorded++] = s;
+      if (onChunk) {
+        streamBuf[streamFill++] = s;
+        if (streamFill >= 1024) {
+          onChunk(streamBuf, streamFill);
+          streamFill = 0;
+        }
+      }
     }
+  }
+  if (onChunk && streamFill > 0) {
+    onChunk(streamBuf, streamFill);
   }
 
   uint32_t pcmBytes = static_cast<uint32_t>(recorded * sizeof(int16_t));

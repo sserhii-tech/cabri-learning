@@ -9,6 +9,7 @@
 #include "hw/input_manager.h"
 #include "net/bridge_client.h"
 #include "net/debug_server.h"
+#include "net/live_radio.h"
 #include "net/msfs_coach.h"
 #include "net/wifi_portal.h"
 
@@ -120,6 +121,7 @@ class TabletApp {
   AudioEngine audio_;
   WifiPortal wifi_;
   BridgeClient bridge_;
+  LiveRadioClient liveRadio_;
   MsfsCoachClient msfsCoach_;
   DebugServer debugServer_;
 

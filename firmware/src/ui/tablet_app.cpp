@@ -213,6 +213,8 @@ void TabletApp::loop() {
     }
   }
 
+  liveRadio_.loop();
+
   InputEvent ev;
   while (input_.popEvent(ev)) {
     lastActivityMs_ = millis();
@@ -941,28 +943,106 @@ void TabletApp::handlePttPress() {
     return;
   }
 
-  String mode = (screen_ == AppScreen::COMMS || screen_ == AppScreen::RT_DRILL || screen_ == AppScreen::EHLE_ATIS)
+  String mode = (screen_ == AppScreen::COMMS || screen_ == AppScreen::RT_DRILL || screen_ == AppScreen::EHLE_ATIS ||
+                 (screen_ == AppScreen::PTT_REPLY && prevScreen_ == AppScreen::RT_DRILL))
                     ? "rt_drill"
                     : "coach";
-  String drillId = (screen_ == AppScreen::RT_DRILL)
+  String drillId = (screen_ == AppScreen::RT_DRILL ||
+                    (screen_ == AppScreen::PTT_REPLY && prevScreen_ == AppScreen::RT_DRILL))
                        ? String(kRtDrillIds[constrain(rtDrillIdx_, 0, NUM_RT_DRILLS - 1)])
                        : "";
+
+  // Attempt low-latency WebSocket Live Radio first (streams mic in real time + instant audio reply).
+  // Automatically falls back to HTTP WAV upload if WS is unavailable or drops mid-turn.
+  if (!liveRadio_.isReady()) {
+    input_.setPttLed(PttLedState::THINKING_CYAN);
+  }
+  bool liveConnected = liveRadio_.ensureConnected(cfg_, mode, drillId, 3200);
+  input_.poll();
+  if (!input_.isPttHeld()) {
+    input_.setPttLed(PttLedState::READY_DIM_GREEN);
+    return;
+  }
+  bool liveStreaming = liveConnected && liveRadio_.startPttTurn();
+
   input_.setPttLed(PttLedState::RECORDING_RED);
   audio_.playChime(ChimeKind::PTT_ON);
-  display_.drawToast(mode == "rt_drill" ? "LISTENING (EHLE RT DRILL)... Release PTT"
-                                        : "LISTENING (CABRI COACH)... Release PTT");
+  display_.drawToast(liveStreaming
+                         ? (mode == "rt_drill" ? "LIVE RADIO ON AIR... Release PTT" : "LIVE COACH LISTENING...")
+                         : (mode == "rt_drill" ? "LISTENING (EHLE RT DRILL)... Release PTT"
+                                               : "LISTENING (CABRI COACH)... Release PTT"));
 
   float durationSec = 0.0f;
-  size_t wavLen = audio_.recordWavToPsram(
+  size_t wavLen = audio_.recordPcmStream(
       [this]() {
         input_.poll();
         return input_.isPttHeld();
       },
+      liveStreaming
+          ? std::function<void(const int16_t*, size_t)>(
+                [this, &liveStreaming](const int16_t* samples, size_t count) {
+                  if (liveStreaming && !liveRadio_.sendPcmChunk(samples, count)) {
+                    liveStreaming = false;
+                  }
+                })
+          : nullptr,
       durationSec);
 
   audio_.playChime(ChimeKind::PTT_OFF);
 
-  if (wavLen == 0 || durationSec < 2.0f) {
+  const float minHoldSec = liveStreaming ? 1.0f : 2.0f;
+  if (wavLen == 0 || durationSec < minHoldSec) {
+    if (liveStreaming) {
+      liveRadio_.disconnect(); // Clear aborted partial activity cleanly
+    }
+    input_.setPttLed(PttLedState::READY_DIM_GREEN);
+    audio_.playChime(ChimeKind::INCORRECT);
+    display_.drawToast("Hold PTT >= " + String(minHoldSec, 1) + "s while speaking (" + String(durationSec, 1) + "s)");
+    return;
+  }
+
+  if (liveStreaming && liveRadio_.isReady()) {
+    input_.setPttLed(PttLedState::THINKING_CYAN);
+    uint32_t t0 = millis();
+    LiveTurnResult liveRes = liveRadio_.finishTurnAndPlay(
+        audio_,
+        [this]() {
+          input_.poll();
+          InputEvent cancelEv;
+          return input_.popEvent(cancelEv);
+        },
+        25000);
+    DebugLog::logf("[LIVE] mode=%s drill=%s (%.1fs) -> ok=%d audio=%d in %lu ms (reply=%s err=%s)",
+                   mode.c_str(), drillId.c_str(), durationSec, liveRes.ok ? 1 : 0, liveRes.audioPlayed ? 1 : 0,
+                   static_cast<unsigned long>(millis() - t0), liveRes.replyId.c_str(),
+                   liveRes.errorMessage.c_str());
+    input_.setPttLed(PttLedState::READY_DIM_GREEN);
+
+    if (liveRes.ok) {
+      if (!liveRes.replyId.isEmpty()) {
+        if (screen_ != AppScreen::PTT_REPLY) {
+          prevScreen_ = screen_;
+        }
+        pttReplyId_ = liveRes.replyId;
+        pttAudioId_ = "live_" + liveRes.replyId;
+        pttPage_ = 0;
+        pttTotalPages_ = max(1, liveRes.pages);
+        screen_ = AppScreen::PTT_REPLY;
+        renderCurrentScreen(false);
+      }
+      return;
+    }
+
+    // If audio already played partially, don't duplicate with HTTP; otherwise fall back seamlessly!
+    liveRadio_.disconnect();
+    if (liveRes.audioPlayed) {
+      return;
+    }
+    DebugLog::logf("[LIVE] Falling back to HTTP PTT upload using captured WAV (%u B)",
+                   static_cast<unsigned>(wavLen));
+  }
+
+  if (durationSec < 2.0f) {
     input_.setPttLed(PttLedState::READY_DIM_GREEN);
     audio_.playChime(ChimeKind::INCORRECT);
     display_.drawToast("Hold PTT >= 2.0s while speaking (" + String(durationSec, 1) + "s)");
@@ -1043,6 +1123,9 @@ void TabletApp::handlePttDebrief(int flightIndex) {
 }
 
 void TabletApp::navigateTo(AppScreen next, bool forceFull) {
+  if (next != AppScreen::RT_DRILL && next != AppScreen::PTT_REPLY) {
+    liveRadio_.disconnect();
+  }
   screen_ = next;
   renderCurrentScreen(forceFull);
 }
@@ -1704,6 +1787,7 @@ void TabletApp::armBirthdayGiftAndSleep() {
   audio_.shutdown();
   display_.powerOffAndHibernate();
   input_.prepareForDeepSleep();
+  liveRadio_.disconnect();
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
   delay(60);
@@ -1727,6 +1811,7 @@ void TabletApp::enterDeepSleep(const String& reason) {
   audio_.shutdown();
   display_.powerOffAndHibernate();
   input_.prepareForDeepSleep();
+  liveRadio_.disconnect();
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
 

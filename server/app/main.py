@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 from typing import Literal
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response
 from app.checklists import CABRI_CHECKLISTS, ChecklistStore, get_checklist
@@ -16,6 +16,7 @@ from app.config import Settings, get_settings
 from app.ehle_weather import EhleWeatherService
 from app.gemini_service import GeminiCoachService
 from app.github_sync import GithubSyncService
+from app.live_voice import run_live_voice_session
 from app.mission_grader import evaluate_mission
 from app.mission_store import MissionStore
 from app.missions import MISSION_IDS, build_mission_brief, list_mission_briefs, recommend_mission_id
@@ -277,6 +278,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "prefetch": {
                 "enabled": cfg.prefetch_enabled,
                 "fast_model": gemini.fast_model,
+                "live_model": cfg.gemini_live_model,
                 **prefetch_mgr.store_for(prof.id).status_summary(),
             },
         }
@@ -753,6 +755,58 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "transcript_summary": reply_text[:180],
             "audio_id": audio_id,
         }
+
+    @app.websocket("/api/v1/voice/live")
+    async def voice_live_ws(
+        ws: WebSocket,
+        mode: str = Query(default="rt_drill"),
+        drill_id: str | None = Query(default=None),
+        profile: str | None = Query(default=None),
+        token: str | None = Query(default=None),
+    ):
+        auth_header = ws.headers.get("authorization") or ""
+        header_ok = bool(auth_header) and hmac.compare_digest(auth_header, expected_auth)
+        query_ok = bool(token) and hmac.compare_digest(token, cfg.device_token)
+        if not (header_ok or query_ok):
+            await ws.close(code=1008, reason="Invalid or missing bearer token")
+            return
+
+        requested_prof = profile or ws.headers.get("x-profile-id")
+        try:
+            prof = profile_store.get_profile(requested_prof)
+        except KeyError:
+            await ws.close(code=1008, reason="Unknown profile")
+            return
+
+        await ws.accept()
+        progress, _ = await _get_context(prof)
+        wx = await weather_svc.get_weather()
+        rt_drill = get_rt_drill(drill_id, wx) if (mode == "rt_drill" and drill_id) else None
+
+        def _store_live_reply(reply_id: str, title: str, pages: list[str], pcm16: bytes) -> None:
+            audio_id = f"live_{reply_id}"
+            if pcm16:
+                state["audio_clips"][audio_id] = pcm16
+            state["ptt_replies"][reply_id] = {
+                "title": title,
+                "pages": pages,
+                "audio_id": audio_id if pcm16 else "",
+            }
+
+        ws_connect_override = getattr(app.state, "live_ws_connect", None)
+        await run_live_voice_session(
+            ws,
+            api_key=cfg.gemini_api_key,
+            model=cfg.gemini_live_model,
+            voice=cfg.gemini_live_voice,
+            allow_mock=cfg.allow_mock_ai,
+            mode=mode,
+            weather=wx,
+            progress=progress,
+            rt_drill=rt_drill,
+            store_reply=_store_live_reply,
+            ws_connect=ws_connect_override,
+        )
 
     @app.get("/api/v1/rt_drills", dependencies=[Depends(require_token)])
     async def get_rt_drills():

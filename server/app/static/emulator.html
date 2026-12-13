@@ -64,6 +64,7 @@
     <button id="checklistsBtn">Checklists</button>
     <button id="msfsDebriefBtn">MSFS Debrief</button>
     <button id="missionBriefBtn">Instructor Brief</button>
+    <label><input id="liveRadioToggle" type="checkbox" checked /> Live Radio (WS)</label>
     <label><input id="offlineToggle" type="checkbox" /> Offline Mode</label>
     <label><input id="simFlash" type="checkbox" checked /> Sim E-Ink Flash</label>
     <button id="syncOfflineBtn">Sync Offline Pack</button>
@@ -1136,7 +1137,116 @@ async function triggerDemoCoachPtt(mode = "coach", flightIndex = null) {
   await fetchScreen("ptt");
   await playPcmAudio(data.audio_id);
 }
-// Real browser mic -> 16kHz mono WAV PTT upload
+const RT_DRILL_IDS = [
+  "rt_basics", "radio_check_startup", "hover_taxi_departure", "downwind_report",
+  "final_landing_readback", "leaving_circuit_info", "inbound_join_atis",
+  "go_around_final", "say_again_traffic", "pan_pan_urgency", "mayday_engine_failure",
+];
+
+// Live Radio WebSocket streaming state (Gemini Live 16kHz PCM relay)
+let liveWs = null, liveWsKey = "", liveWsReady = false, liveAudioCtx = null;
+let liveMicStream = null, liveProcessor = null, liveMicSource = null;
+let liveNextPlayTime = 0, liveUsingWsForTurn = false;
+
+function wsUrl(path) {
+  const http = apiUrl(path);
+  if (http.startsWith("https://")) return "wss://" + http.slice(8);
+  if (http.startsWith("http://")) return "ws://" + http.slice(7);
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}${http}`;
+}
+
+function closeLiveWs() {
+  if (liveWs) { try { liveWs.close(); } catch {} liveWs = null; }
+  liveWsReady = false;
+  liveWsKey = "";
+}
+
+function stopLiveMicCapture() {
+  if (liveProcessor) { try { liveProcessor.disconnect(); } catch {} liveProcessor = null; }
+  if (liveMicSource) { try { liveMicSource.disconnect(); } catch {} liveMicSource = null; }
+  if (liveMicStream) { liveMicStream.getTracks().forEach(t => t.stop()); liveMicStream = null; }
+}
+
+function playLivePcmChunk(arrayBuf) {
+  if (!state.soundEnabled) return;
+  const actx = getAudioCtx();
+  const int16 = new Int16Array(arrayBuf);
+  if (!int16.length) return;
+  const buf = actx.createBuffer(1, int16.length, 16000);
+  const ch = buf.getChannelData(0);
+  for (let i = 0; i < int16.length; i++) ch[i] = int16[i] / 32768;
+  const src = actx.createBufferSource();
+  src.buffer = buf;
+  src.connect(actx.destination);
+  const now = actx.currentTime;
+  if (liveNextPlayTime < now + 0.02) liveNextPlayTime = now + 0.04;
+  src.start(liveNextPlayTime);
+  liveNextPlayTime += buf.duration;
+}
+
+async function ensureLiveWs(mode, drillId) {
+  const key = `${mode}|${drillId || ""}|${state.activeProfileId}|${tokenInput.value.trim()}`;
+  if (liveWs && liveWs.readyState === WebSocket.OPEN && liveWsReady && liveWsKey === key) {
+    return true;
+  }
+  closeLiveWs();
+  const qs = new URLSearchParams({ mode, token: tokenInput.value.trim() });
+  if (drillId) qs.set("drill_id", drillId);
+  if (state.activeProfileId) qs.set("profile", state.activeProfileId);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => { if (!settled) { settled = true; resolve(ok); } };
+    const timer = setTimeout(() => { closeLiveWs(); finish(false); }, 6000);
+    const sock = new WebSocket(wsUrl(`/api/v1/voice/live?${qs.toString()}`));
+    sock.binaryType = "arraybuffer";
+    liveWs = sock;
+    liveWsKey = key;
+
+    sock.onmessage = async (ev) => {
+      if (ev.data instanceof ArrayBuffer) {
+        playLivePcmChunk(ev.data);
+        return;
+      }
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "ready") {
+          clearTimeout(timer);
+          liveWsReady = true;
+          log(`[LIVE WS] Connected (${msg.model})`);
+          finish(true);
+        } else if (msg.type === "turn_complete") {
+          pttBtn.classList.remove("thinking");
+          bezelEl.classList.remove("busy");
+          state.busy = false;
+          log(`[LIVE WS] ATC: ${msg.transcript}`);
+          if (msg.reply_id) {
+            state.replyId = msg.reply_id;
+            state.audioId = `live_${msg.reply_id}`;
+            if (state.screen !== "rt_drill") {
+              state.page = 0;
+              await fetchScreen("ptt");
+            }
+          }
+        } else if (msg.type === "error") {
+          log(`[LIVE WS] Error: ${msg.message}`);
+          clearTimeout(timer);
+          finish(false);
+        }
+      } catch {}
+    };
+    sock.onerror = () => { clearTimeout(timer); closeLiveWs(); finish(false); };
+    sock.onclose = () => {
+      clearTimeout(timer);
+      liveWsReady = false;
+      if (liveWs === sock) liveWs = null;
+      finish(false);
+    };
+  });
+}
+
+// Real browser mic -> 16kHz mono WAV PTT upload (or live WebSocket PCM streaming)
 let mediaRec = null, chunks = [], pttKeyed = false, pttStartMs = 0;
 const MIN_PTT_HOLD_MS = 2000;
 async function startPtt() {
@@ -1145,8 +1255,48 @@ async function startPtt() {
   if (state.offline) { log("Wi-Fi required for live PTT coach."); return; }
   pttKeyed = true;
   pttStartMs = performance.now();
+  liveUsingWsForTurn = false;
   playChime("ptt_on");
   pttBtn.classList.add("recording");
+
+  const useLiveWs = document.getElementById("liveRadioToggle")?.checked && state.screen !== "msfs_debrief";
+  if (useLiveWs) {
+    const mode = (state.rtMode || state.screen === "rt_drill" || state.screen === "comms") ? "rt_drill" : "coach";
+    const drillId = state.screen === "rt_drill" ? (RT_DRILL_IDS[state.page] || "rt_basics") : "";
+    log("[LIVE WS] Keyed — streaming 16kHz PCM...");
+    const ok = await ensureLiveWs(mode, drillId);
+    if (ok && pttKeyed && liveWs && liveWs.readyState === WebSocket.OPEN) {
+      try {
+        liveMicStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, sampleRate: 16000 } });
+        if (!pttKeyed) { stopLiveMicCapture(); return; }
+        liveUsingWsForTurn = true;
+        liveNextPlayTime = 0;
+        liveWs.send(JSON.stringify({ type: "ptt_start" }));
+        liveAudioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+        liveMicSource = liveAudioCtx.createMediaStreamSource(liveMicStream);
+        liveProcessor = liveAudioCtx.createScriptProcessor(2048, 1, 1);
+        liveProcessor.onaudioprocess = (e) => {
+          if (!pttKeyed || !liveWs || liveWs.readyState !== WebSocket.OPEN) return;
+          const f32 = e.inputBuffer.getChannelData(0);
+          const i16 = new Int16Array(f32.length);
+          for (let i = 0; i < f32.length; i++) {
+            const s = Math.max(-1, Math.min(1, f32[i]));
+            i16[i] = s < 0 ? s * 32768 : s * 32767;
+          }
+          liveWs.send(i16.buffer);
+        };
+        liveMicSource.connect(liveProcessor);
+        liveProcessor.connect(liveAudioCtx.destination);
+        return;
+      } catch {
+        stopLiveMicCapture();
+        log("[LIVE WS] Mic unavailable — falling back to HTTP PTT.");
+      }
+    } else if (pttKeyed) {
+      log("[LIVE WS] WebSocket unavailable — falling back to HTTP PTT.");
+    }
+  }
+
   log("PTT keyed — hold at least 2.0s while speaking...");
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -1167,6 +1317,20 @@ async function stopPtt() {
   if (!pttBtn.classList.contains("recording")) return;
   pttBtn.classList.remove("recording");
   playChime("ptt_off");
+
+  if (liveUsingWsForTurn) {
+    liveUsingWsForTurn = false;
+    stopLiveMicCapture();
+    if (liveAudioCtx) { try { liveAudioCtx.close(); } catch {} liveAudioCtx = null; }
+    if (liveWs && liveWs.readyState === WebSocket.OPEN) {
+      state.busy = true;
+      bezelEl.classList.add("busy");
+      pttBtn.classList.add("thinking");
+      liveWs.send(JSON.stringify({ type: "ptt_end" }));
+      log("[LIVE WS] Transmitted — awaiting ATC...");
+    }
+    return;
+  }
   const heldMs = performance.now() - pttStartMs;
   if (heldMs < MIN_PTT_HOLD_MS) {
     if (mediaRec && mediaRec.state !== "inactive") {
@@ -1213,11 +1377,6 @@ async function stopPtt() {
         wavBytes = new Uint8Array(out);
       } catch { log("Using fallback demo WAV payload."); }
     }
-    const RT_DRILL_IDS = [
-      "rt_basics", "radio_check_startup", "hover_taxi_departure", "downwind_report",
-      "final_landing_readback", "leaving_circuit_info", "inbound_join_atis",
-      "go_around_final", "say_again_traffic", "pan_pan_urgency", "mayday_engine_failure",
-    ];
     const mode = (state.rtMode || state.screen === "rt_drill" || state.screen === "comms") ? "rt_drill" : "coach";
     const qs = new URLSearchParams({ mode });
     if (state.screen === "rt_drill") qs.set("drill_id", RT_DRILL_IDS[state.page] || "rt_basics");
