@@ -152,6 +152,71 @@ void AudioEngine::playChime(ChimeKind kind) {
   }
 }
 
+void AudioEngine::playBirthdayMelody(std::function<void(int)> onNoteCb) {
+  // Classic "Happy Birthday to You" in C major (gentle warm sine + 2nd harmonic)
+  struct Note {
+    float freq;
+    uint16_t ms;
+    uint16_t gapMs;
+  };
+  static constexpr Note kSong[] = {
+      {392.00f, 220, 40},  {392.00f, 160, 40},  {440.00f, 380, 60},  {392.00f, 380, 60},
+      {523.25f, 380, 60},  {493.88f, 680, 120},
+      {392.00f, 220, 40},  {392.00f, 160, 40},  {440.00f, 380, 60},  {392.00f, 380, 60},
+      {587.33f, 380, 60},  {523.25f, 680, 120},
+      {392.00f, 220, 40},  {392.00f, 160, 40},  {783.99f, 380, 60},  {659.25f, 380, 60},
+      {523.25f, 380, 60},  {493.88f, 380, 60},  {440.00f, 620, 120},
+      {698.46f, 220, 40},  {698.46f, 160, 40},  {659.25f, 380, 60},  {523.25f, 380, 60},
+      {587.33f, 380, 60},  {523.25f, 820, 40},
+  };
+
+  if (!ampOk_ || txChan_ == nullptr || !isEnabled()) {
+    // Still cycle LED callback briefly even if muted
+    if (onNoteCb) {
+      for (int i = 0; i < 8; ++i) {
+        onNoteCb(i);
+        delay(120);
+      }
+    }
+    return;
+  }
+
+  digitalWrite(AMP_SD, HIGH);
+  writeSilenceMs(35);
+
+  const float vol = (volumePct_ / 100.0f) * 0.28f;
+  int16_t chunk[256 * 2];
+  constexpr int kCount = sizeof(kSong) / sizeof(kSong[0]);
+
+  for (int idx = 0; idx < kCount; ++idx) {
+    if (onNoteCb) onNoteCb(idx);
+    const size_t totalSamples = (AUDIO_SAMPLE_RATE_HZ * kSong[idx].ms) / 1000;
+    size_t produced = 0;
+    while (produced < totalSamples) {
+      size_t n = min(static_cast<size_t>(256), totalSamples - produced);
+      for (size_t i = 0; i < n; ++i) {
+        size_t sIdx = produced + i;
+        float env = 1.0f;
+        if (sIdx < 160) env = static_cast<float>(sIdx) / 160.0f;
+        else if (totalSamples - sIdx < 240) env = static_cast<float>(totalSamples - sIdx) / 240.0f;
+        float t = static_cast<float>(sIdx) / AUDIO_SAMPLE_RATE_HZ;
+        float wave = 0.82f * sinf(2.0f * PI * kSong[idx].freq * t) +
+                     0.18f * sinf(4.0f * PI * kSong[idx].freq * t);
+        int16_t sample = static_cast<int16_t>(wave * 28000.0f * vol * env);
+        chunk[2 * i]     = sample;
+        chunk[2 * i + 1] = sample;
+      }
+      size_t written = 0;
+      i2s_channel_write(txChan_, chunk, n * 4, &written, pdMS_TO_TICKS(200));
+      produced += n;
+    }
+    writeSilenceMs(kSong[idx].gapMs);
+  }
+
+  writeSilenceMs(110);
+  digitalWrite(AMP_SD, LOW);
+}
+
 void AudioEngine::beginPcmStream() {
   if (!ampOk_ || txChan_ == nullptr || !isEnabled()) return;
   digitalWrite(AMP_SD, HIGH);

@@ -17,6 +17,7 @@ enum class InputEventType {
   ENC_PRESS,
   PTT_DOWN,
   PTT_UP,
+  SECRET_BIRTHDAY,
 };
 
 struct InputEvent {
@@ -73,6 +74,11 @@ class InputManager {
   bool homeLongFired_ = false;
   bool homePendingSingle_ = false;
   uint32_t homeFirstReleaseMs_ = 0;
+
+  // Secret Birthday Combo (hold S2 + S3 together >= 600 ms)
+  bool secretDown_ = false;
+  uint32_t secretDownMs_ = 0;
+  bool secretFired_ = false;
 
   // EC11 push button debounce
   bool lastEc11Sw_ = true;

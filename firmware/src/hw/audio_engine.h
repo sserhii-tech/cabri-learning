@@ -32,6 +32,7 @@ class AudioEngine {
 
   void playChime(ChimeKind kind);
   void playTone(float freqHz, uint32_t durationMs, float gainScale = 0.25f);
+  void playBirthdayMelody(std::function<void(int)> onNoteCb = nullptr);
 
   // Stream raw 16 kHz 16-bit signed mono PCM directly to MAX98357A speaker
   void playPcm16Mono(const int16_t* samples, size_t count);

@@ -8,6 +8,7 @@
 #include "hw/display_driver.h"
 #include "hw/input_manager.h"
 #include "net/bridge_client.h"
+#include "net/debug_server.h"
 #include "net/msfs_coach.h"
 #include "net/wifi_portal.h"
 
@@ -33,6 +34,7 @@ enum class AppScreen {
   SETTINGS,
   PTT_REPLY,
   PORTAL,
+  BIRTHDAY,
 };
 
 struct QuizMetaQuestion {
@@ -83,6 +85,11 @@ class TabletApp {
   void syncOfflinePack();
   void enterSetupPortal();
   void exitSetupPortal();
+  void startDebugServer();
+  void showBirthdaySurprise(bool playMelody = true);
+  void playBirthdayCelebration();
+  void armBirthdayGiftAndSleep();
+  static const char* screenName(AppScreen s);
 
   // Offline native fallback renderers (so tablet works 100% without Wi-Fi)
   void drawOfflineHome();
@@ -111,11 +118,13 @@ class TabletApp {
   WifiPortal wifi_;
   BridgeClient bridge_;
   MsfsCoachClient msfsCoach_;
+  DebugServer debugServer_;
 
   AppScreen screen_ = AppScreen::HOME;
   AppScreen prevScreen_ = AppScreen::HOME;
   bool online_ = false;
   bool currentFrameIsLandscape_ = false;
+  bool pendingArmGiftSleep_ = false;
   uint32_t lastActivityMs_ = 0;
 
   // Navigation cursors & paging
@@ -137,6 +146,7 @@ class TabletApp {
   String quizChosen_ = "A";
   int quizScore_ = 0;
   std::vector<QuizMetaQuestion> quizQuestions_;
+  std::vector<String> quizAnswers_;
   std::vector<String> quizMissed_;
 
   // Checklist state

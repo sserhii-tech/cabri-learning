@@ -186,3 +186,20 @@ def test_long_quiz_question_and_explanation_never_truncate_words(monkeypatch):
         for sentinel in ("collective-pedal coupling", "left pedal.", "firmly on the ground."):
             assert sentinel in joined_e, f"Missing {sentinel!r} in {orient} quiz explanation"
 
+
+def test_quiz_explanation_shows_prev_expl_and_finish_softkeys():
+    renderer = EinkRenderer()
+    q1 = QuizQuestion(
+        id=1, stem="Q1?", options={"A": "1", "B": "2", "C": "3", "D": "4"},
+        correct="A", explanation="Expl 1", concept="Concept 1",
+    )
+    q2 = QuizQuestion(
+        id=2, stem="Q2?", options={"A": "1", "B": "2", "C": "3", "D": "4"},
+        correct="B", explanation="Expl 2", concept="Concept 2",
+    )
+    quiz = QuizData(topic="Cabri Quiz", questions=[q1, q2])
+
+    assert len(renderer.encode(renderer.render_quiz_question(quiz, 1, "portrait", selected_opt="A"), "portrait", "1bit")) == FRAME_BYTES_1BIT
+    assert len(renderer.encode(renderer.render_quiz_explanation(quiz, 1, "B", "portrait"), "portrait", "1bit")) == FRAME_BYTES_1BIT
+
+

@@ -17,6 +17,7 @@ struct TabletConfig {
   String orientation = "portrait";
   int volumePct = 70;            // 0..100 (0 = muted)
   bool soundEnabled = true;
+  bool giftModeArmed = false;    // One-shot: wakes straight into Yasha's Birthday Card + melody!
   int lastWifiIdx = 0;
   std::vector<SavedWifiNet> wifiNets;
 };
@@ -36,6 +37,7 @@ class ConfigStore {
     cfg.orientation  = prefs.getString("orient", "portrait");
     cfg.volumePct    = constrain(prefs.getInt("vol_pct", 70), 0, 100);
     cfg.soundEnabled = prefs.getBool("sound_on", true);
+    cfg.giftModeArmed = prefs.getBool("gift_armed", false);
     cfg.lastWifiIdx  = prefs.getInt("wifi_last", 0);
 
     cfg.wifiNets.clear();
@@ -63,6 +65,7 @@ class ConfigStore {
     prefs.putString("orient", cfg.orientation);
     prefs.putInt("vol_pct", constrain(cfg.volumePct, 0, 100));
     prefs.putBool("sound_on", cfg.soundEnabled);
+    prefs.putBool("gift_armed", cfg.giftModeArmed);
     prefs.putInt("wifi_last", cfg.lastWifiIdx);
 
     int count = min(static_cast<int>(cfg.wifiNets.size()), MAX_WIFI_NETS);

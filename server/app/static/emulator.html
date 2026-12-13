@@ -621,7 +621,7 @@ async function playPcmAudio(audioId) {
 }
 
 async function startQuiz(count = 10) {
-  state.page = 0; state.quizCorrectCount = 0; state.quizMissed = []; state.chosen = "";
+  state.page = 0; state.quizCorrectCount = 0; state.quizMissed = []; state.quizAnswers = {}; state.chosen = ""; state.cursor = 0;
   state.orientation = "portrait";
   if (state.offline) {
     state.quizMeta = state.offlineCache["quiz_0.json"];
@@ -691,17 +691,28 @@ async function handleSoftkey(idx) {
   } else if (state.screen === "quiz_q") {
     const letter = ["A", "B", "C", "D"][idx];
     state.chosen = letter;
+    if (!state.quizAnswers) state.quizAnswers = {};
+    const prevChoice = state.quizAnswers[state.page];
+    state.quizAnswers[state.page] = letter;
     const q = state.quizMeta?.questions?.[state.page];
     if (q) {
-      if (letter === q.correct) { state.quizCorrectCount++; playChime("correct"); }
-      else { state.quizMissed.push(q.concept); playChime("incorrect"); }
+      if (!prevChoice) {
+        if (letter === q.correct) { state.quizCorrectCount++; playChime("correct"); }
+        else { state.quizMissed.push(q.concept); playChime("incorrect"); }
+      } else {
+        playChime(letter === q.correct ? "correct" : "incorrect");
+      }
     }
     await fetchScreen("quiz_e");
   } else if (state.screen === "quiz_e") {
     if (idx === 0) {
       const total = state.quizMeta?.questions?.length || 1;
-      if (state.page + 1 < total) { state.page++; state.chosen = ""; await fetchScreen("quiz_q"); }
-      else {
+      if (state.page + 1 < total) {
+        state.page++;
+        const saved = state.quizAnswers?.[state.page] || "";
+        if (saved) { state.chosen = saved; await fetchScreen("quiz_e"); }
+        else { state.chosen = ""; state.cursor = 0; await fetchScreen("quiz_q"); }
+      } else {
         const payload = { topic: state.quizMeta.topic, score: `${state.quizCorrectCount}/${total}`, missed_concepts: state.quizMissed };
         if (state.offline) { state.pendingSync.push(payload); log(`Queued offline quiz score: ${payload.score}`); }
         else { await fetch(apiUrl("/api/v1/quiz/submit"), { method:"POST", headers:{...authHeaders(),"Content-Type":"application/json"}, body: JSON.stringify(payload) }); log(`Submitted quiz score: ${payload.score}`); }
@@ -723,7 +734,15 @@ async function handleSoftkey(idx) {
       const data = await resp.json();
       await playPcmAudio(data.audio_id);
     }
-    if (idx === 2) { state.orientation = "portrait"; await fetchScreen("weak_spots"); }
+    if (idx === 2) {
+      if (state.page > 0) {
+        state.page--;
+        state.chosen = state.quizAnswers?.[state.page] || "A";
+        await fetchScreen("quiz_e");
+      } else {
+        state.orientation = "portrait"; await fetchScreen("weak_spots");
+      }
+    }
     if (idx === 3) { state.orientation = "portrait"; await fetchScreen("home"); }
   } else if (state.screen === "ehle_atis") {
     if (idx === 0 && !state.offline) {
@@ -825,8 +844,16 @@ homeBtn.addEventListener("mousedown", () => {
   homeLongPressed = false;
   homePressTimer = setTimeout(() => {
     homeLongPressed = true;
-    state.orientation = "landscape";
-    fetchScreen("idle");
+    playChime("select");
+    if (state.screen === "home") {
+      state.orientation = "landscape";
+      fetchScreen("idle");
+    } else {
+      state.orientation = "portrait";
+      state.page = 0;
+      state.cursor = 0;
+      fetchScreen("home");
+    }
   }, 700);
 });
 function cancelHomeHold() {
@@ -837,6 +864,18 @@ homeBtn.addEventListener("mouseleave", cancelHomeHold);
 homeBtn.addEventListener("click", () => {
   if (homeLongPressed) { homeLongPressed = false; return; }
   playChime("select");
+  if ((state.screen === "quiz_q" || state.screen === "quiz_e") && state.page > 0) {
+    state.page--;
+    state.chosen = state.quizAnswers?.[state.page] || "A";
+    state.cursor = 0;
+    fetchScreen("quiz_e");
+    return;
+  }
+  if (state.screen === "ehle_atis") { state.orientation = "portrait"; state.cursor = 0; fetchScreen("comms"); return; }
+  if (state.screen === "mission" || state.screen === "msfs_debrief") { state.orientation = "portrait"; state.cursor = 0; fetchScreen("sim_practice"); return; }
+  if (["checklist", "ehle_circuit", "cabri_limits", "cabri_flows", "weak_spots"].includes(state.screen)) {
+    state.orientation = "portrait"; state.cursor = 0; fetchScreen("kneepad"); return;
+  }
   state.orientation = "portrait";
   state.page = 0;
   fetchScreen("home");

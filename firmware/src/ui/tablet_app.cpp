@@ -1,4 +1,5 @@
 #include "ui/tablet_app.h"
+#include "birthday_frame.h"
 
 #include <ArduinoJson.h>
 #include <Fonts/FreeSans12pt7b.h>
@@ -89,12 +90,13 @@ void drawFilledArrowRight(DisplayDriver::DisplayType& d, int cx, int cy, int siz
 }  // namespace
 
 void TabletApp::begin() {
-  Serial.println("\n=== CABRI G2 FLIGHT COACH TABLET ===");
+  DebugLog::init();
+  DebugLog::logf("=== CABRI G2 FLIGHT COACH TABLET ===");
 
   store_.load(cfg_);
-  Serial.printf("[CFG] Bridge=%s Profile=%s MSFS=%s Vol=%d%% WiFiNets=%u\n",
-                cfg_.bridgeUrl.c_str(), cfg_.profileId.c_str(), cfg_.msfsUrl.c_str(),
-                cfg_.volumePct, static_cast<unsigned>(cfg_.wifiNets.size()));
+  DebugLog::logf("[CFG] Bridge=%s Profile=%s MSFS=%s Vol=%d%% WiFiNets=%u",
+                 cfg_.bridgeUrl.c_str(), cfg_.profileId.c_str(), cfg_.msfsUrl.c_str(),
+                 cfg_.volumePct, static_cast<unsigned>(cfg_.wifiNets.size()));
 
   // CRITICAL HARDWARE ORDER:
   // 1. DisplayDriver MUST init BEFORE AudioEngine so IO16 is subsequently owned by I2S0 RX!
@@ -135,6 +137,24 @@ void TabletApp::begin() {
     return;
   }
 
+  // Secret Birthday Present Wake Mode: if armed before gift-wrapping, wake straight into
+  // Yasha's Birthday Card + Happy Birthday melody + rainbow LED (100% offline-safe!),
+  // then clear the one-shot flag so subsequent daily boots go straight to Home!
+  if (cfg_.giftModeArmed) {
+    DebugLog::logf("[GIFT] Armed Birthday Gift Mode wake! Celebrating for Yasha...");
+    cfg_.giftModeArmed = false;
+    store_.save(cfg_);
+    showBirthdaySurprise(true);
+    // Connect Wi-Fi quietly in background-ready state only after she dismisses the card,
+    // or connect right now so Home loads immediately when she presses a key:
+    online_ = wifi_.connectSaved(cfg_, store_, 4500);
+    if (online_) {
+      startDebugServer();
+      bridge_.flushOfflineQueue(cfg_);
+    }
+    return;
+  }
+
   // Connect to saved 2.4 GHz Wi-Fi
   display_.drawStatusCard("CABRI G2 FLIGHT COACH",
                           "Connecting to Wi-Fi...",
@@ -142,14 +162,16 @@ void TabletApp::begin() {
                           "Hold S1+HOME on boot for Setup / OTA");
   online_ = wifi_.connectSaved(cfg_, store_, 5000);
   if (online_) {
-    Serial.printf("[NET] Connected: %s (%s)\n", wifi_.connectedSsid().c_str(), wifi_.localIp().c_str());
+    DebugLog::logf("[NET] Connected: %s (%s, RSSI %d dBm)",
+                   wifi_.connectedSsid().c_str(), wifi_.localIp().c_str(), WiFi.RSSI());
+    startDebugServer();
     int flushed = bridge_.flushOfflineQueue(cfg_);
     if (flushed > 0) {
-      Serial.printf("[SYNC] Flushed %d queued offline actions\n", flushed);
+      DebugLog::logf("[SYNC] Flushed %d queued offline actions", flushed);
     }
     input_.setPttLed(PttLedState::READY_DIM_GREEN);
   } else {
-    Serial.println("[NET] Offline Flight-Bag mode");
+    DebugLog::logf("[NET] Offline Flight-Bag mode");
     input_.setPttLed(PttLedState::OFF);
   }
 
@@ -172,6 +194,14 @@ void TabletApp::loop() {
       audio_.setVolume(cfg_.volumePct, cfg_.soundEnabled);
       audio_.playChime(ChimeKind::COMPLETE);
       exitSetupPortal();
+      return;
+    }
+  } else {
+    debugServer_.handleClient();
+    if (pendingArmGiftSleep_) {
+      pendingArmGiftSleep_ = false;
+      delay(150);
+      armBirthdayGiftAndSleep();
       return;
     }
   }
@@ -226,10 +256,55 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
     else if (ev.type == InputEventType::SOFTKEY_4) ev.type = InputEventType::SOFTKEY_1;
   }
 
-  // Global HOME events
+  // Global Secret Birthday Combo: Hold S2 + S3 together (>= 0.6 s) from ANY screen!
+  if (ev.type == InputEventType::SECRET_BIRTHDAY) {
+    DebugLog::logf("[GIFT] Secret S2+S3 combo -> Birthday Surprise Mode!");
+    showBirthdaySurprise(true);
+    return;
+  }
+
+  // Special Birthday Card screen controls:
+  //   Hold HOME -> Arm Gift Mode & sleep keeping the Birthday picture on screen!
+  //   PTT / EC11 Click -> Replay Happy Birthday melody + rainbow LED
+  //   HOME / S1..S4 -> Exit to normal Home menu
+  if (screen_ == AppScreen::BIRTHDAY) {
+    if (ev.type == InputEventType::HOME_LONG) {
+      armBirthdayGiftAndSleep();
+      return;
+    }
+    if (ev.type == InputEventType::PTT_DOWN || ev.type == InputEventType::ENC_PRESS) {
+      playBirthdayCelebration();
+      return;
+    }
+    if (ev.type == InputEventType::HOME_SHORT || ev.type == InputEventType::SOFTKEY_1 ||
+        ev.type == InputEventType::SOFTKEY_2 || ev.type == InputEventType::SOFTKEY_3 ||
+        ev.type == InputEventType::SOFTKEY_4) {
+      audio_.playChime(ChimeKind::SELECT);
+      input_.setPttLed(online_ ? PttLedState::READY_DIM_GREEN : PttLedState::OFF);
+      navigateTo(AppScreen::HOME, true);
+    }
+    return;
+  }
+
+  // Global HOME events:
+  //   Long-press HOME on HOME (title screen) -> Desk Stand Sleep
+  //   Long-press HOME on any other screen    -> Jump straight to HOME (Main Menu)
   if (ev.type == InputEventType::HOME_LONG) {
-    audio_.playChime(ChimeKind::PTT_OFF);
-    enterDeepSleep("home_long_press");
+    if (screen_ == AppScreen::HOME) {
+      audio_.playChime(ChimeKind::PTT_OFF);
+      enterDeepSleep("home_long_press");
+      return;
+    }
+    if (screen_ == AppScreen::PORTAL) {
+      audio_.playChime(ChimeKind::SELECT);
+      exitSetupPortal();
+      return;
+    }
+    audio_.playChime(ChimeKind::SELECT);
+    if (screen_ == AppScreen::LIVE_COACH_ACTIVE) {
+      input_.setPttLed(online_ ? PttLedState::READY_DIM_GREEN : PttLedState::OFF);
+    }
+    navigateTo(AppScreen::HOME, false);
     return;
   }
 
@@ -251,12 +326,49 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
     return;
   }
 
+  // Short-press HOME = universal BACK button (one step back!)
   if (ev.type == InputEventType::HOME_SHORT) {
     audio_.playChime(ChimeKind::SELECT);
+    if ((screen_ == AppScreen::QUIZ_Q || screen_ == AppScreen::QUIZ_E) && quizIndex_ > 0) {
+      --quizIndex_;
+      quizChosen_ = (quizIndex_ < static_cast<int>(quizAnswers_.size()) && !quizAnswers_[quizIndex_].isEmpty())
+                        ? quizAnswers_[quizIndex_]
+                        : "A";
+      quizCursor_ = 0;
+      navigateTo(AppScreen::QUIZ_E);
+      return;
+    }
+    if (screen_ == AppScreen::EHLE_ATIS) {
+      navigateTo(AppScreen::COMMS);
+      return;
+    }
     if (screen_ == AppScreen::LIVE_COACH_ACTIVE) {
       input_.setPttLed(online_ ? PttLedState::READY_DIM_GREEN : PttLedState::OFF);
+      openLiveCoachPicker();
+      return;
     }
-    navigateTo(AppScreen::HOME, false);
+    if (screen_ == AppScreen::LIVE_COACH_RESULT) {
+      openLiveCoachPicker();
+      return;
+    }
+    if (screen_ == AppScreen::LIVE_COACH_PICKER || screen_ == AppScreen::MISSION ||
+        screen_ == AppScreen::MSFS_DEBRIEF) {
+      navigateTo(AppScreen::SIM_PRACTICE);
+      return;
+    }
+    if (screen_ == AppScreen::CHECKLIST || screen_ == AppScreen::EHLE_CIRCUIT ||
+        screen_ == AppScreen::CABRI_LIMITS || screen_ == AppScreen::CABRI_FLOWS ||
+        screen_ == AppScreen::WEAK_SPOTS) {
+      navigateTo(AppScreen::KNEEPAD);
+      return;
+    }
+    if (screen_ == AppScreen::PTT_REPLY) {
+      navigateTo(prevScreen_);
+      return;
+    }
+    if (screen_ != AppScreen::HOME) {
+      navigateTo(AppScreen::HOME, false);
+    }
     return;
   }
 
@@ -334,7 +446,7 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
         renderCurrentScreen(false);
       } else if (ev.type == InputEventType::ENC_PRESS) {
         const char* opts[4] = {"A", "B", "C", "D"};
-        submitQuizAnswer(opts[quizCursor_]);
+        submitQuizAnswer(opts[constrain(quizCursor_, 0, 3)]);
       } else if (ev.type == InputEventType::SOFTKEY_1) {
         submitQuizAnswer("A");
       } else if (ev.type == InputEventType::SOFTKEY_2) {
@@ -354,14 +466,26 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
         if (quizIndex_ + 1 < static_cast<int>(quizQuestions_.size())) {
           ++quizIndex_;
           quizCursor_ = 0;
-          navigateTo(AppScreen::QUIZ_Q);
+          if (quizIndex_ < static_cast<int>(quizAnswers_.size()) && !quizAnswers_[quizIndex_].isEmpty()) {
+            quizChosen_ = quizAnswers_[quizIndex_];
+            navigateTo(AppScreen::QUIZ_E);
+          } else {
+            navigateTo(AppScreen::QUIZ_Q);
+          }
         } else {
           finishQuizAndSubmit();
         }
       } else if (ev.type == InputEventType::SOFTKEY_2) {
         playQuizExplanationAudio();
-      } else if (ev.type == InputEventType::SOFTKEY_3) {
-        if (quizIndex_ < static_cast<int>(quizQuestions_.size())) {
+      } else if (ev.type == InputEventType::SOFTKEY_3 || ev.type == InputEventType::ENC_CCW) {
+        if (quizIndex_ > 0) {
+          audio_.playChime(ChimeKind::SELECT);
+          --quizIndex_;
+          quizChosen_ = (quizIndex_ < static_cast<int>(quizAnswers_.size()) && !quizAnswers_[quizIndex_].isEmpty())
+                            ? quizAnswers_[quizIndex_]
+                            : "A";
+          navigateTo(AppScreen::QUIZ_E);
+        } else if (ev.type == InputEventType::SOFTKEY_3 && quizIndex_ < static_cast<int>(quizQuestions_.size())) {
           const String& c = quizQuestions_[quizIndex_].conceptName;
           if (!c.isEmpty()) {
             quizMissed_.push_back(c);
@@ -815,7 +939,11 @@ void TabletApp::handlePttPress() {
   input_.setPttLed(PttLedState::THINKING_CYAN);
   display_.drawToast("Sending to Cabri Coach (" + String(durationSec, 1) + "s)...");
 
+  uint32_t t0 = millis();
   PttUploadResult res = bridge_.uploadPttWav(cfg_, audio_.wavBuffer(), wavLen, mode);
+  DebugLog::logf("[PTT] mode=%s wav=%u B (%.1fs) -> HTTP %d in %lu ms (audio=%s)",
+                 mode.c_str(), static_cast<unsigned>(wavLen), durationSec, res.httpCode,
+                 static_cast<unsigned long>(millis() - t0), res.audioId.c_str());
   input_.setPttLed(PttLedState::READY_DIM_GREEN);
 
   if (!res.ok) {
@@ -920,15 +1048,19 @@ bool TabletApp::fetchAndDrawBridgeScreen(const String& screenId, const String& e
                                          const String& offlineFallbackAsset,
                                          bool offlineIs4Gray, bool forceFull) {
   if (online_) {
+    uint32_t t0 = millis();
     ScreenFrameResult res = bridge_.fetchScreen(cfg_, screenId, extraQuery);
     if (res.ok && res.data) {
       totalPages_ = max(1, res.totalPages);
       currentFrameIsLandscape_ = (res.orientation == "landscape");
+      DebugLog::logf("[UI] GET screen/%s (%s, %s) OK in %lu ms",
+                     screenId.c_str(), res.orientation.c_str(), res.is4Gray ? "4gray" : "1bit",
+                     static_cast<unsigned long>(millis() - t0));
       display_.drawPackedFrame(res.data, res.len, res.is4Gray, forceFull);
       return true;
     }
-    Serial.printf("[UI] Bridge fetch failed for '%s' (HTTP %d), trying offline fallback\n",
-                  screenId.c_str(), res.httpCode);
+    DebugLog::logf("[UI] Bridge fetch failed for '%s' (HTTP %d, %lu ms), trying offline fallback",
+                   screenId.c_str(), res.httpCode, static_cast<unsigned long>(millis() - t0));
   }
 
   if (!offlineFallbackAsset.isEmpty()) {
@@ -1093,6 +1225,10 @@ void TabletApp::renderCurrentScreen(bool forceFull) {
     case AppScreen::PORTAL:
       display_.drawWifiSetupQr(WifiPortal::AP_SSID, WifiPortal::AP_PASS, "192.168.4.1");
       break;
+    case AppScreen::BIRTHDAY:
+      currentFrameIsLandscape_ = true;
+      display_.drawPackedFrame(kBirthdayFrame, BIRTHDAY_FRAME_BYTES, false, true);
+      break;
   }
 }
 
@@ -1143,6 +1279,7 @@ void TabletApp::completeLesson() {
 
 void TabletApp::startQuiz() {
   quizQuestions_.clear();
+  quizAnswers_.clear();
   quizMissed_.clear();
   quizIndex_ = 0;
   quizCursor_ = 0;
@@ -1163,6 +1300,7 @@ void TabletApp::startQuiz() {
         quizQuestions_.push_back(mq);
       }
       if (!quizQuestions_.empty()) {
+        quizAnswers_.assign(quizQuestions_.size(), "");
         navigateTo(AppScreen::QUIZ_Q);
         return;
       }
@@ -1182,6 +1320,7 @@ void TabletApp::startQuiz() {
       quizQuestions_.push_back(mq);
     }
     if (!quizQuestions_.empty()) {
+      quizAnswers_.assign(quizQuestions_.size(), "");
       quizIsOffline_ = true;
       navigateTo(AppScreen::QUIZ_Q);
       return;
@@ -1195,13 +1334,17 @@ void TabletApp::startQuiz() {
 void TabletApp::submitQuizAnswer(const String& choice) {
   if (quizIndex_ >= static_cast<int>(quizQuestions_.size())) return;
   quizChosen_ = choice;
+  bool alreadyAnswered = (quizIndex_ < static_cast<int>(quizAnswers_.size()) && !quizAnswers_[quizIndex_].isEmpty());
+  if (quizIndex_ < static_cast<int>(quizAnswers_.size())) {
+    quizAnswers_[quizIndex_] = choice;
+  }
   const auto& q = quizQuestions_[quizIndex_];
   if (choice.equalsIgnoreCase(q.correct)) {
-    ++quizScore_;
+    if (!alreadyAnswered) ++quizScore_;
     audio_.playChime(ChimeKind::CORRECT);
   } else {
     audio_.playChime(ChimeKind::INCORRECT);
-    if (!q.conceptName.isEmpty()) quizMissed_.push_back(q.conceptName);
+    if (!alreadyAnswered && !q.conceptName.isEmpty()) quizMissed_.push_back(q.conceptName);
   }
   navigateTo(AppScreen::QUIZ_E);
 }
@@ -1356,7 +1499,83 @@ void TabletApp::syncOfflinePack() {
   renderCurrentScreen(false);
 }
 
+const char* TabletApp::screenName(AppScreen s) {
+  switch (s) {
+    case AppScreen::HOME: return "HOME";
+    case AppScreen::LESSON: return "LESSON";
+    case AppScreen::QUIZ_Q: return "QUIZ_Q";
+    case AppScreen::QUIZ_E: return "QUIZ_E";
+    case AppScreen::COMMS: return "COMMS";
+    case AppScreen::EHLE_ATIS: return "EHLE_ATIS";
+    case AppScreen::SIM_PRACTICE: return "SIM_PRACTICE";
+    case AppScreen::LIVE_COACH_PICKER: return "LIVE_COACH_PICKER";
+    case AppScreen::LIVE_COACH_ACTIVE: return "LIVE_COACH_ACTIVE";
+    case AppScreen::LIVE_COACH_RESULT: return "LIVE_COACH_RESULT";
+    case AppScreen::MISSION: return "MISSION";
+    case AppScreen::MSFS_DEBRIEF: return "MSFS_DEBRIEF";
+    case AppScreen::KNEEPAD: return "KNEEPAD";
+    case AppScreen::CHECKLIST: return "CHECKLIST";
+    case AppScreen::EHLE_CIRCUIT: return "EHLE_CIRCUIT";
+    case AppScreen::CABRI_LIMITS: return "CABRI_LIMITS";
+    case AppScreen::CABRI_FLOWS: return "CABRI_FLOWS";
+    case AppScreen::WEAK_SPOTS: return "WEAK_SPOTS";
+    case AppScreen::SETTINGS: return "SETTINGS";
+    case AppScreen::PTT_REPLY: return "PTT_REPLY";
+    case AppScreen::PORTAL: return "PORTAL";
+    case AppScreen::BIRTHDAY: return "BIRTHDAY";
+  }
+  return "UNKNOWN";
+}
+
+void TabletApp::startDebugServer() {
+  debugServer_.begin(
+      [this]() {
+        DebugStatusSnapshot snap;
+        snap.ip = wifi_.localIp();
+        snap.ssid = wifi_.connectedSsid();
+        snap.rssi = WiFi.RSSI();
+        snap.vbat = input_.readBatteryVolts();
+        snap.battPct = input_.readBatteryPercent();
+        snap.screen = screenName(screen_);
+        snap.profile = cfg_.profileId;
+        snap.orientation = currentFrameIsLandscape_ ? "landscape" : "portrait";
+        snap.msfsUrl = cfg_.msfsUrl;
+        snap.volumePct = cfg_.volumePct;
+        return snap;
+      },
+      [this](const String& action) -> String {
+        lastActivityMs_ = millis();
+        if (action == "chime") {
+          DebugLog::logf("[DBG] Remote chime test (vol=%d%%)", cfg_.volumePct);
+          audio_.playChime(ChimeKind::COMPLETE);
+          return "Chime played";
+        }
+        if (action == "refresh") {
+          DebugLog::logf("[DBG] Remote full E-Ink refresh");
+          renderCurrentScreen(true);
+          return "Screen refreshed";
+        }
+        if (action == "portal") {
+          DebugLog::logf("[DBG] Remote Setup AP requested");
+          enterSetupPortal();
+          return "Setup AP started";
+        }
+        if (action == "birthday") {
+          DebugLog::logf("[DBG] Remote Birthday Card preview");
+          showBirthdaySurprise(true);
+          return "Birthday card displayed!";
+        }
+        if (action == "arm_gift") {
+          DebugLog::logf("[DBG] Remote Arm Birthday Gift & Sleep scheduled");
+          pendingArmGiftSleep_ = true;
+          return "Birthday Gift Mode armed — drawing card & sleeping!";
+        }
+        return "Unknown action: " + action;
+      });
+}
+
 void TabletApp::enterSetupPortal() {
+  debugServer_.stop();
   screen_ = AppScreen::PORTAL;
   input_.setPttLed(PttLedState::THINKING_CYAN);
   wifi_.startPortal(cfg_, store_);
@@ -1372,13 +1591,60 @@ void TabletApp::exitSetupPortal() {
   online_ = wifi_.connectSaved(cfg_, store_, 5000);
   input_.setPttLed(online_ ? PttLedState::READY_DIM_GREEN : PttLedState::OFF);
   if (online_) {
+    DebugLog::logf("[NET] Reconnected: %s (%s, RSSI %d dBm)",
+                   wifi_.connectedSsid().c_str(), wifi_.localIp().c_str(), WiFi.RSSI());
+    startDebugServer();
     bridge_.flushOfflineQueue(cfg_);
   }
   navigateTo(AppScreen::HOME, true);
 }
 
+void TabletApp::playBirthdayCelebration() {
+  static constexpr uint8_t kRainbow[6][3] = {
+      {150, 0, 60},   // Magenta
+      {150, 50, 0},   // Warm Gold
+      {0, 140, 40},   // Emerald
+      {0, 120, 140},  // Sky Cyan
+      {60, 40, 160},  // Royal Blue
+      {160, 100, 0},  // Amber
+  };
+  audio_.playBirthdayMelody([this](int step) {
+    const auto& c = kRainbow[step % 6];
+    input_.setPttRgb(c[0], c[1], c[2]);
+  });
+  input_.setPttRgb(140, 30, 80); // Warm celebratory pink-magenta glow while on card
+}
+
+void TabletApp::showBirthdaySurprise(bool playMelody) {
+  screen_ = AppScreen::BIRTHDAY;
+  currentFrameIsLandscape_ = true;
+  display_.drawPackedFrame(kBirthdayFrame, BIRTHDAY_FRAME_BYTES, false, true);
+  if (playMelody) {
+    playBirthdayCelebration();
+  }
+}
+
+void TabletApp::armBirthdayGiftAndSleep() {
+  DebugLog::logf("[GIFT] Arming Birthday Present Mode (keeping Birthday Card on E-Ink & sleeping)...");
+  cfg_.giftModeArmed = true;
+  store_.save(cfg_);
+  screen_ = AppScreen::BIRTHDAY;
+  currentFrameIsLandscape_ = true;
+  display_.drawPackedFrame(kBirthdayFrame, BIRTHDAY_FRAME_BYTES, false, true);
+  audio_.playChime(ChimeKind::COMPLETE);
+  debugServer_.stop();
+  audio_.shutdown();
+  display_.powerOffAndHibernate();
+  input_.prepareForDeepSleep();
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  delay(60);
+  esp_deep_sleep_start();
+}
+
 void TabletApp::enterDeepSleep(const String& reason) {
-  Serial.printf("[PWR] Entering deep sleep (%s)...\n", reason.c_str());
+  DebugLog::logf("[PWR] Entering deep sleep (%s)...", reason.c_str());
+  debugServer_.stop();
 
   // Render Desk Dashboard (online or offline cached) before powering off display
   if (reason != "critical_battery") {

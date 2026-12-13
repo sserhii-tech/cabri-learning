@@ -758,7 +758,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(status_code=404, detail="Quiz not found")
             q_idx = max(0, min(page, len(quiz.questions) - 1))
             return (
-                renderer.render_quiz_question(quiz, q_idx, orientation, selected_opt=(chosen.upper() or (["A", "B", "C", "D"][cursor] if cursor in (0, 1, 2, 3) else None))),
+                renderer.render_quiz_question(
+                    quiz,
+                    q_idx,
+                    orientation,
+                    selected_opt=(chosen.upper() or (["A", "B", "C", "D"][cursor] if cursor in (0, 1, 2, 3) else None)),
+                ),
                 orientation,
                 "1bit",
                 len(quiz.questions),

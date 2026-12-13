@@ -671,8 +671,10 @@ class EinkRenderer:
         is_correct = chosen_opt == q.correct
         verdict = "CORRECT" if is_correct else f"INCORRECT (ANS: {q.correct})"
         y = self._draw_header(draw, w, verdict, f"Q {q_idx + 1}/{len(quiz.questions)}")
+        next_lbl = "Finish" if q_idx + 1 >= len(quiz.questions) else "Next Q"
+        s3_lbl = "Prev Expl" if q_idx > 0 else "WeakSpot"
         cw, cy_max = self._draw_softkeys(
-            draw, w, h, orientation, ["Next Q", "Listen", "WeakSpot", "Home"], active_idx=cursor
+            draw, w, h, orientation, [next_lbl, "Listen", s3_lbl, "Home"], active_idx=cursor
         )
 
         # Dynamic-height summary banner (wraps full Concept without chopping)

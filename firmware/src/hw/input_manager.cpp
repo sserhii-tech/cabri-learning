@@ -260,6 +260,19 @@ void InputManager::poll() {
       if (pressed & (1U << PCF_BIT_S3)) pushEvent(InputEventType::SOFTKEY_3);
       if (pressed & (1U << PCF_BIT_S4)) pushEvent(InputEventType::SOFTKEY_4);
 
+      // Secret Birthday Combo: hold S2 + S3 together for >= 600 ms
+      bool s2AndS3Down = ((state & (1U << PCF_BIT_S2)) == 0) && ((state & (1U << PCF_BIT_S3)) == 0);
+      if (s2AndS3Down && !secretDown_) {
+        secretDown_ = true;
+        secretDownMs_ = now;
+        secretFired_ = false;
+      } else if (s2AndS3Down && secretDown_ && !secretFired_ && (now - secretDownMs_ >= 600)) {
+        secretFired_ = true;
+        pushEvent(InputEventType::SECRET_BIRTHDAY);
+      } else if (!s2AndS3Down) {
+        secretDown_ = false;
+      }
+
       bool homeNow = (state & (1U << PCF_BIT_HOME)) == 0;
       if (homeNow && !homeDown_) {
         homeDown_ = true;
