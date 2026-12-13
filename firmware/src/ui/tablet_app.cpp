@@ -31,6 +31,9 @@ const char* kRtDrillIds[11] = {
     "pan_pan_urgency",      "mayday_engine_failure",
 };
 
+const char* kRtFreqIds[5] = {"atis", "del", "twr", "info", "guard"};
+const int kRtDefaultFreqIdx[11] = {1, 1, 2, 2, 2, 3, 2, 2, 2, 2, 2};
+
 String truncateText(const String& s, size_t maxLen) {
   if (s.length() <= maxLen) return s;
   if (maxLen <= 3) return s.substring(0, maxLen);
@@ -219,6 +222,16 @@ void TabletApp::loop() {
   while (input_.popEvent(ev)) {
     lastActivityMs_ = millis();
     handleEvent(ev);
+  }
+
+  // Pre-warm Live Radio WebSocket silently after user pauses 1.5s on an RT Drill stage
+  if (online_ && screen_ == AppScreen::RT_DRILL && !liveRadio_.isReady() &&
+      (millis() - lastActivityMs_) >= 1500 &&
+      (lastLiveWarmAttemptMs_ == 0 || (millis() - lastLiveWarmAttemptMs_) >= 15000)) {
+    lastLiveWarmAttemptMs_ = millis();
+    String drillId = String(kRtDrillIds[constrain(rtDrillIdx_, 0, NUM_RT_DRILLS - 1)]);
+    String freqId = String(kRtFreqIds[constrain(rtFreqIdx_, 0, NUM_RT_FREQS - 1)]);
+    liveRadio_.ensureConnected(cfg_, "rt_drill", drillId, 5500, freqId);
   }
 
   // Periodic Live Coach polling when active
@@ -521,13 +534,16 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
       } else if (ev.type == InputEventType::ENC_PRESS) {
         audio_.playChime(ChimeKind::SELECT);
         if (commsCursor_ == 0) navigateTo(AppScreen::EHLE_ATIS);
-        else if (commsCursor_ == 1) navigateTo(AppScreen::RT_DRILL);
-        else navigateTo(AppScreen::EHLE_CIRCUIT);
+        else if (commsCursor_ == 1) {
+          rtFreqIdx_ = kRtDefaultFreqIdx[constrain(rtDrillIdx_, 0, NUM_RT_DRILLS - 1)];
+          navigateTo(AppScreen::RT_DRILL);
+        } else navigateTo(AppScreen::EHLE_CIRCUIT);
       } else if (ev.type == InputEventType::SOFTKEY_1) {
         audio_.playChime(ChimeKind::SELECT);
         navigateTo(AppScreen::EHLE_ATIS);
       } else if (ev.type == InputEventType::SOFTKEY_2) {
         audio_.playChime(ChimeKind::SELECT);
+        rtFreqIdx_ = kRtDefaultFreqIdx[constrain(rtDrillIdx_, 0, NUM_RT_DRILLS - 1)];
         navigateTo(AppScreen::RT_DRILL);
       } else if (ev.type == InputEventType::SOFTKEY_3) {
         audio_.playChime(ChimeKind::SELECT);
@@ -540,19 +556,45 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
     }
 
     case AppScreen::RT_DRILL: {
-      if (ev.type == InputEventType::SOFTKEY_1 || ev.type == InputEventType::ENC_CCW) {
+      if (ev.type == InputEventType::SOFTKEY_1) {
         if (rtDrillIdx_ > 0) {
           --rtDrillIdx_;
+          rtFreqIdx_ = kRtDefaultFreqIdx[rtDrillIdx_];
+          liveRadio_.disconnect();
+          lastLiveWarmAttemptMs_ = 0;
           audio_.playChime(ChimeKind::TICK);
           renderCurrentScreen(false);
         }
-      } else if (ev.type == InputEventType::SOFTKEY_2 || ev.type == InputEventType::ENC_CW) {
+      } else if (ev.type == InputEventType::SOFTKEY_2) {
         if (rtDrillIdx_ + 1 < NUM_RT_DRILLS) {
           ++rtDrillIdx_;
+          rtFreqIdx_ = kRtDefaultFreqIdx[rtDrillIdx_];
+          liveRadio_.disconnect();
+          lastLiveWarmAttemptMs_ = 0;
           audio_.playChime(ChimeKind::TICK);
           renderCurrentScreen(false);
         }
-      } else if (ev.type == InputEventType::SOFTKEY_3 || ev.type == InputEventType::ENC_PRESS) {
+      } else if (ev.type == InputEventType::ENC_CW) {
+        rtFreqIdx_ = (rtFreqIdx_ + 1) % NUM_RT_FREQS;
+        audio_.playChime(ChimeKind::TICK);
+        if (liveRadio_.isReady()) {
+          liveRadio_.sendTune(String(kRtFreqIds[rtFreqIdx_]));
+        }
+        renderCurrentScreen(false);
+      } else if (ev.type == InputEventType::ENC_CCW) {
+        rtFreqIdx_ = (rtFreqIdx_ + NUM_RT_FREQS - 1) % NUM_RT_FREQS;
+        audio_.playChime(ChimeKind::TICK);
+        if (liveRadio_.isReady()) {
+          liveRadio_.sendTune(String(kRtFreqIds[rtFreqIdx_]));
+        }
+        renderCurrentScreen(false);
+      } else if (ev.type == InputEventType::ENC_PRESS) {
+        if (rtFreqIdx_ == 0) {
+          playAtisAudio();
+        } else {
+          playRtExampleAudio();
+        }
+      } else if (ev.type == InputEventType::SOFTKEY_3) {
         playRtExampleAudio();
       } else if (ev.type == InputEventType::SOFTKEY_4) {
         audio_.playChime(ChimeKind::SELECT);
@@ -904,25 +946,72 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
     }
 
     case AppScreen::PTT_REPLY: {
-      if (ev.type == InputEventType::SOFTKEY_1 || ev.type == InputEventType::ENC_CCW) {
-        if (pttPage_ > 0) {
-          --pttPage_;
-          audio_.playChime(ChimeKind::TICK);
-          renderCurrentScreen(false);
-        }
-      } else if (ev.type == InputEventType::SOFTKEY_2 || ev.type == InputEventType::ENC_CW) {
-        if (pttPage_ + 1 < pttTotalPages_) {
-          ++pttPage_;
-          audio_.playChime(ChimeKind::TICK);
-          renderCurrentScreen(false);
-        }
-      } else if (ev.type == InputEventType::SOFTKEY_3 || ev.type == InputEventType::ENC_PRESS) {
+      if (ev.type == InputEventType::SOFTKEY_1 || ev.type == InputEventType::ENC_PRESS) {
+        // S1: Replay / Play Audio
         if (online_ && !pttAudioId_.isEmpty()) {
           bridge_.streamAudioToSpeaker(cfg_, pttAudioId_, audio_, [this]() {
             input_.poll();
             InputEvent cancelEv;
             return input_.popEvent(cancelEv);
           });
+        }
+      } else if (ev.type == InputEventType::ENC_CCW) {
+        if (pttPage_ > 0) {
+          --pttPage_;
+          audio_.playChime(ChimeKind::TICK);
+          renderCurrentScreen(false);
+        }
+      } else if (ev.type == InputEventType::SOFTKEY_2 || ev.type == InputEventType::ENC_CW) {
+        // S2: Next Pg or Next Drill (when RT drill is complete on last page)
+        if (pttPage_ + 1 < pttTotalPages_) {
+          ++pttPage_;
+          audio_.playChime(ChimeKind::TICK);
+          renderCurrentScreen(false);
+        } else if (ev.type == InputEventType::SOFTKEY_2 && prevScreen_ == AppScreen::RT_DRILL && pttDrillComplete_) {
+          audio_.playChime(ChimeKind::SELECT);
+          if (rtDrillIdx_ + 1 < NUM_RT_DRILLS) ++rtDrillIdx_;
+          rtFreqIdx_ = kRtDefaultFreqIdx[rtDrillIdx_];
+          pttDrillComplete_ = false;
+          liveRadio_.disconnect();
+          lastLiveWarmAttemptMs_ = 0;
+          navigateTo(AppScreen::RT_DRILL);
+        }
+      } else if (ev.type == InputEventType::SOFTKEY_3) {
+        // S3: Grade Drill (if active RT drill) or Retry (if already complete)
+        if (prevScreen_ == AppScreen::RT_DRILL) {
+          if (pttDrillComplete_) {
+            audio_.playChime(ChimeKind::SELECT);
+            pttDrillComplete_ = false;
+            rtFreqIdx_ = kRtDefaultFreqIdx[constrain(rtDrillIdx_, 0, NUM_RT_DRILLS - 1)];
+            liveRadio_.disconnect();
+            lastLiveWarmAttemptMs_ = 0;
+            navigateTo(AppScreen::RT_DRILL);
+          } else if (liveRadio_.isReady()) {
+            audio_.playChime(ChimeKind::SELECT);
+            input_.setPttLed(PttLedState::THINKING_CYAN);
+            display_.drawToast("Grading RT drill...");
+            LiveTurnResult gRes = liveRadio_.finishDrillAndPlay(
+                audio_,
+                [this]() {
+                  input_.poll();
+                  InputEvent cancelEv;
+                  return input_.popEvent(cancelEv);
+                },
+                25000);
+            input_.setPttLed(PttLedState::READY_DIM_GREEN);
+            liveRadio_.disconnect();
+            if (gRes.ok && !gRes.replyId.isEmpty()) {
+              audio_.playChime(ChimeKind::COMPLETE);
+              pttReplyId_ = gRes.replyId;
+              pttAudioId_ = "live_" + gRes.replyId;
+              pttPage_ = 0;
+              pttTotalPages_ = max(1, gRes.pages);
+              pttDrillComplete_ = true;
+              renderCurrentScreen(false);
+            } else {
+              display_.drawToast("Grade unavailable");
+            }
+          }
         }
       } else if (ev.type == InputEventType::SOFTKEY_4) {
         audio_.playChime(ChimeKind::SELECT);
@@ -951,13 +1040,23 @@ void TabletApp::handlePttPress() {
                     (screen_ == AppScreen::PTT_REPLY && prevScreen_ == AppScreen::RT_DRILL))
                        ? String(kRtDrillIds[constrain(rtDrillIdx_, 0, NUM_RT_DRILLS - 1)])
                        : "";
+  String freqId = (screen_ == AppScreen::RT_DRILL ||
+                   (screen_ == AppScreen::PTT_REPLY && prevScreen_ == AppScreen::RT_DRILL))
+                      ? String(kRtFreqIds[constrain(rtFreqIdx_, 0, NUM_RT_FREQS - 1)])
+                      : "";
+
+  if (freqId == "atis") {
+    audio_.playChime(ChimeKind::INCORRECT);
+    display_.drawToast("ATIS 120.730 is RX-only! Turn knob to DEL/TWR");
+    return;
+  }
 
   // Attempt low-latency WebSocket Live Radio first (streams mic in real time + instant audio reply).
   // Automatically falls back to HTTP WAV upload if WS is unavailable or drops mid-turn.
   if (!liveRadio_.isReady()) {
     input_.setPttLed(PttLedState::THINKING_CYAN);
   }
-  bool liveConnected = liveRadio_.ensureConnected(cfg_, mode, drillId, 3200);
+  bool liveConnected = liveRadio_.ensureConnected(cfg_, mode, drillId, 6000, freqId);
   input_.poll();
   if (!input_.isPttHeld()) {
     input_.setPttLed(PttLedState::READY_DIM_GREEN);
@@ -1019,6 +1118,11 @@ void TabletApp::handlePttPress() {
     input_.setPttLed(PttLedState::READY_DIM_GREEN);
 
     if (liveRes.ok) {
+      if (liveRes.drillComplete) {
+        audio_.playChime(ChimeKind::COMPLETE);
+        liveRadio_.disconnect();
+        lastLiveWarmAttemptMs_ = 0;
+      }
       if (!liveRes.replyId.isEmpty()) {
         if (screen_ != AppScreen::PTT_REPLY) {
           prevScreen_ = screen_;
@@ -1027,6 +1131,7 @@ void TabletApp::handlePttPress() {
         pttAudioId_ = "live_" + liveRes.replyId;
         pttPage_ = 0;
         pttTotalPages_ = max(1, liveRes.pages);
+        pttDrillComplete_ = liveRes.drillComplete;
         screen_ = AppScreen::PTT_REPLY;
         renderCurrentScreen(false);
       }
@@ -1053,7 +1158,7 @@ void TabletApp::handlePttPress() {
   display_.drawToast("Sending to Cabri Coach (" + String(durationSec, 1) + "s)...");
 
   uint32_t t0 = millis();
-  PttUploadResult res = bridge_.uploadPttWav(cfg_, audio_.wavBuffer(), wavLen, mode, -1, drillId);
+  PttUploadResult res = bridge_.uploadPttWav(cfg_, audio_.wavBuffer(), wavLen, mode, -1, drillId, freqId);
   DebugLog::logf("[PTT] mode=%s drill=%s wav=%u B (%.1fs) -> HTTP %d in %lu ms (audio=%s)",
                  mode.c_str(), drillId.c_str(), static_cast<unsigned>(wavLen), durationSec, res.httpCode,
                  static_cast<unsigned long>(millis() - t0), res.audioId.c_str());
@@ -1072,6 +1177,7 @@ void TabletApp::handlePttPress() {
   pttAudioId_ = res.audioId;
   pttPage_ = 0;
   pttTotalPages_ = max(1, res.pages);
+  pttDrillComplete_ = (mode == "rt_drill");
   screen_ = AppScreen::PTT_REPLY;
   renderCurrentScreen(false);
 
@@ -1110,6 +1216,7 @@ void TabletApp::handlePttDebrief(int flightIndex) {
   pttAudioId_ = res.audioId;
   pttPage_ = 0;
   pttTotalPages_ = max(1, res.pages);
+  pttDrillComplete_ = false;
   screen_ = AppScreen::PTT_REPLY;
   renderCurrentScreen(false);
 
@@ -1250,7 +1357,7 @@ void TabletApp::renderCurrentScreen(bool forceFull) {
       break;
     }
     case AppScreen::RT_DRILL: {
-      String q = commonQuery() + "&page=" + String(rtDrillIdx_);
+      String q = commonQuery(rtFreqIdx_) + "&page=" + String(rtDrillIdx_);
       if (!fetchAndDrawBridgeScreen("rt_drill", q, "", false, forceFull)) {
         display_.drawStatusCard("EHLE RT TRAINER",
                                 "Requires Wi-Fi to load RT drills & ATC coach.",

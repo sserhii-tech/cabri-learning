@@ -70,6 +70,13 @@ def test_live_voice_ws_mock_session_streams_pcm_and_stores_eink_reply(tmp_path: 
         ws.send_json({"type": "ping"})
         assert ws.receive_json() == {"type": "pong"}
 
+        # Switch frequency mid-session (e.g. Delivery -> Tower)
+        ws.send_json({"type": "tune", "freq": "twr"})
+        tuned = ws.receive_json()
+        assert tuned["type"] == "tuned"
+        assert tuned["freq"] == "twr"
+        assert tuned["mhz"] == "135.180"
+
         ws.send_json({"type": "ptt_start"})
         assert ws.receive_json()["type"] == "listening"
         ws.send_bytes(b"\x00\x01" * 1600)
@@ -90,7 +97,24 @@ def test_live_voice_ws_mock_session_streams_pcm_and_stores_eink_reply(tmp_path: 
         assert len(pcm_received) > 0 and len(pcm_received) % 2 == 0
         assert turn_done is not None
         assert "PH-HCC" in turn_done["transcript"]
-        reply_id = turn_done["reply_id"]
+        assert turn_done["drill_complete"] is False  # Turn 1 of 2-turn downwind drill
+
+        # Explicit finish_drill immediately wraps up with instructor debrief + drill_complete=True
+        ws.send_json({"type": "finish_drill"})
+        pcm_grade = bytearray()
+        grade_done = None
+        while True:
+            msg = ws.receive()
+            if msg.get("bytes") is not None:
+                pcm_grade.extend(msg["bytes"])
+            elif msg.get("text") is not None:
+                grade_done = json.loads(msg["text"])
+                if grade_done.get("type") == "turn_complete":
+                    break
+        assert grade_done is not None and grade_done["drill_complete"] is True
+        assert "Drill complete" in grade_done["transcript"]
+        reply_id = grade_done["reply_id"]
+        pcm_received = pcm_grade
 
     # Stored transcript renders cleanly as a 48,000-byte 1-bit E-Ink screen
     scr = client.get(f"/api/v1/screen/ptt?reply_id={reply_id}&orientation=portrait", headers=headers)

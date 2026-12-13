@@ -42,7 +42,8 @@ class BridgeClient {
 
   // Upload 16 kHz mono WAV recorded in PSRAM to POST /api/v1/voice/ptt
   PttUploadResult uploadPttWav(const TabletConfig& cfg, const uint8_t* wavData, size_t wavLen,
-                               const String& mode, int flightIndex = -1, const String& drillId = "");
+                               const String& mode, int flightIndex = -1, const String& drillId = "",
+                               const String& freqId = "");
 
   // Stream GET /api/v1/audio/{audio_id} straight into MAX98357A speaker (cancellable!)
   bool streamAudioToSpeaker(const TabletConfig& cfg, const String& audioId,

@@ -17,7 +17,7 @@ from app.models import (
     ProgressLog,
     QuizData,
 )
-from app.rt_drills import RtDrillStage
+from app.rt_drills import EHLE_FREQUENCIES, RtDrillStage, freq_index_for_id
 
 
 def _clip_segment(
@@ -712,12 +712,40 @@ class EinkRenderer:
         page_idx: int,
         total_pages: int,
         orientation: Orientation = "portrait",
+        is_rt: bool = False,
+        drill_complete: bool = False,
     ) -> Image.Image:
         """Render a paginated PTT voice coach or RT drill reply screen (auto-fits font)."""
         img, draw, w, h = self._canvas(orientation)
         y = self._draw_header(draw, w, title, f"P {page_idx + 1}/{max(1, total_pages)}")
-        cw, cy_max = self._draw_softkeys(draw, w, h, orientation, ["Play Audio", "Next Pg", "RT Mode", "Home"])
-        self._draw_fitted_wrapped(draw, page_text, 18, y + 12, cw - 36, cy_max - 8)
+        if is_rt and drill_complete:
+            s2_lbl = "Next Pg" if (page_idx + 1 < total_pages) else "Next Drill"
+            softkeys = ["Replay", s2_lbl, "Retry", "Back"]
+        elif is_rt:
+            softkeys = ["Replay", "Next Pg", "Grade", "Back"]
+        else:
+            softkeys = ["Play Audio", "Next Pg", "RT Mode", "Home"]
+        cw, cy_max = self._draw_softkeys(draw, w, h, orientation, softkeys)
+
+        body_bottom = cy_max - 8
+        if is_rt:
+            cta_h = 30
+            cta_y0 = cy_max - cta_h - 4
+            draw.rounded_rectangle([14, cta_y0, cw - 14, cy_max - 4], radius=6, fill=0)
+            cta_txt = (
+                "DRILL COMPLETE! S2: NEXT STAGE • S3: RETRY"
+                if drill_complete
+                else "HOLD PTT TO READ BACK • S3: FINISH & GRADE"
+            )
+            draw.text(
+                (22, cta_y0 + 7),
+                self._truncate_to_width(draw, cta_txt, self.f_b_xxs, cw - 44),
+                fill=255,
+                font=self.f_b_xxs,
+            )
+            body_bottom = cta_y0 - 6
+
+        self._draw_fitted_wrapped(draw, page_text, 18, y + 12, cw - 36, body_bottom)
         return img
 
     def render_rt_drill(
@@ -727,18 +755,19 @@ class EinkRenderer:
         total: int,
         orientation: Orientation = "portrait",
         cursor: int | None = None,
+        active_freq_id: str | None = None,
     ) -> Image.Image:
-        """Render a progressive EHLE Radio Telephony (RT) training card with situation, task, and phraseology."""
+        """Render a progressive EHLE Radio Telephony (RT) training card with COM1 frequency selector."""
         img, draw, w, h = self._canvas(orientation)
         header_title = f"RT TRAINER • {stage.level_badge}"
         y = self._draw_header(draw, w, header_title, f"{index + 1}/{max(1, total)}")
         cw, cy_max = self._draw_softkeys(
-            draw, w, h, orientation, ["Prev", "Next", "Example", "ATIS"], active_idx=cursor
+            draw, w, h, orientation, ["Prev", "Next", "Example", "ATIS"], active_idx=None
         )
 
-        # Compact black banner: Stage Title + Frequency/RWY
+        # Compact banner: Stage Title + Frequency/RWY context
         is_emerg = stage.level_badge in ("URGENCY", "MAYDAY")
-        banner_h = 62 if orientation == "portrait" else 52
+        banner_h = 54 if orientation == "portrait" else 46
         draw.rounded_rectangle(
             [14, y + 6, cw - 14, y + 6 + banner_h],
             radius=7,
@@ -748,28 +777,68 @@ class EinkRenderer:
         )
         bfg = 255 if is_emerg else 0
         draw.text(
-            (24, y + 12),
-            self._truncate_to_width(draw, stage.title, self.f_b_md if orientation == "portrait" else self.f_b_sm, cw - 48),
+            (22, y + 10),
+            self._truncate_to_width(draw, stage.title, self.f_b_sm, cw - 44),
             fill=bfg,
-            font=(self.f_b_md if orientation == "portrait" else self.f_b_sm),
+            font=self.f_b_sm,
         )
         draw.text(
-            (24, y + (40 if orientation == "portrait" else 31)),
-            self._truncate_to_width(draw, stage.frequency_label, self.f_mono, cw - 48),
+            (22, y + (34 if orientation == "portrait" else 28)),
+            self._truncate_to_width(draw, stage.frequency_label, self.f_mono, cw - 44),
             fill=bfg,
             font=self.f_mono,
         )
 
-        # Bottom PTT call-to-action strip
-        cta_h = 32
+        # COM1 VHF Radio Tuner Bar (controlled via EC11 rotary encoder!)
+        if active_freq_id is not None:
+            tuned_idx = freq_index_for_id(active_freq_id, fallback=freq_index_for_id(stage.default_freq_id))
+        elif cursor is not None and 0 <= cursor < len(EHLE_FREQUENCIES):
+            tuned_idx = cursor
+        else:
+            tuned_idx = freq_index_for_id(stage.default_freq_id)
+        tuned = EHLE_FREQUENCIES[tuned_idx]
+
+        com_y0 = y + 6 + banner_h + 6
+        com_h = 40 if orientation == "portrait" else 34
+        gap = 4
+        n_freqs = len(EHLE_FREQUENCIES)
+        strip_x0 = 14
+        strip_w = cw - 28
+        pill_w = (strip_w - gap * (n_freqs - 1)) // n_freqs
+        for f_idx, freq in enumerate(EHLE_FREQUENCIES):
+            px0 = strip_x0 + f_idx * (pill_w + gap)
+            px1 = px0 + pill_w if f_idx < n_freqs - 1 else (cw - 14)
+            is_tuned = f_idx == tuned_idx
+            draw.rounded_rectangle(
+                [px0, com_y0, px1, com_y0 + com_h],
+                radius=5,
+                fill=(0 if is_tuned else 255),
+                outline=0,
+                width=(2 if is_tuned else 1),
+            )
+            fg = 255 if is_tuned else 0
+            # Center short label + MHz inside each frequency pill
+            lbl_short = freq.short
+            lbl_mhz = freq.mhz[:6] if orientation == "portrait" else freq.mhz
+            sw = int(draw.textlength(lbl_short, font=self.f_b_xxs))
+            mw = int(draw.textlength(lbl_mhz, font=self.f_xxs))
+            cx = (px0 + px1) // 2
+            draw.text((cx - sw // 2, com_y0 + (4 if orientation == "portrait" else 2)), lbl_short, fill=fg, font=self.f_b_xxs)
+            draw.text((cx - mw // 2, com_y0 + (21 if orientation == "portrait" else 17)), lbl_mhz, fill=fg, font=self.f_xxs)
+
+        # Bottom PTT / COM1 status bar
+        cta_h = 30
         cta_y0 = cy_max - cta_h - 4
         draw.rounded_rectangle([14, cta_y0, cw - 14, cy_max - 4], radius=6, fill=0)
-        cta_txt = "HOLD PTT TO TRANSMIT — ATC WILL RESPOND & GRADE"
+        if tuned.rx_only:
+            cta_txt = f"COM1 {tuned.short} {tuned.mhz} (RX ONLY) • CLICK KNOB: LISTEN"
+        else:
+            cta_txt = f"COM1 {tuned.short} {tuned.mhz} • HOLD PTT TO TX • KNOB: TUNE"
         draw.text(
-            (24, cta_y0 + 7),
-            self._truncate_to_width(draw, cta_txt, self.f_b_xs, cw - 48),
+            (22, cta_y0 + 7),
+            self._truncate_to_width(draw, cta_txt, self.f_b_xxs, cw - 44),
             fill=255,
-            font=self.f_b_xs,
+            font=self.f_b_xxs,
         )
 
         # Body content: Situation + Your Task + Phraseology Checklist (auto-fitted so zero text clips!)
@@ -779,7 +848,7 @@ class EinkRenderer:
             f"# YOUR TASK\n{stage.task}\n\n"
             f"# PHRASEOLOGY GUIDE\n{checklist_md}"
         )
-        body_y = y + 6 + banner_h + 10
+        body_y = com_y0 + com_h + 8
         self._draw_fitted_wrapped(
             draw,
             body,
@@ -788,10 +857,10 @@ class EinkRenderer:
             cw - 36,
             cta_y0 - 6,
             tiers=[
-                (self.f_sm, self.f_b_sm, 22),
+                (self.f_sm, self.f_b_sm, 21),
                 (self.f_xs, self.f_b_xs, 18),
-                (self.f_13, self.f_b_xxs, 16),
-                (self.f_xxs, self.f_b_xxs, 14),
+                (self.f_13, self.f_b_xxs, 15),
+                (self.f_xxs, self.f_b_xxs, 13),
             ],
         )
         return img
@@ -810,13 +879,13 @@ class EinkRenderer:
 
         if orientation == "portrait":
             draw.rounded_rectangle([14, y + 8, cw - 14, y + 118], radius=8, fill=0)
-            draw.text((24, y + 16), f"ACTIVE RWY {weather.active_rwy} ({weather.circuit_dir} SOUTH)", fill=255, font=self.f_b_md)
+            draw.text((24, y + 16), f"INFO {weather.atis_phonetic.upper()} ({weather.atis_letter}) • RWY {weather.active_rwy} {weather.circuit_dir}", fill=255, font=self.f_b_md)
             draw.text((24, y + 50), "ATIS 120.730  |  DEL 123.680", fill=255, font=self.f_mono)
             draw.text((24, y + 78), "TWR 135.180   |  ELEV -13 FT", fill=255, font=self.f_mono)
             y2 = y + 132
         else:
             draw.rounded_rectangle([14, y + 8, cw - 14, y + 108], radius=8, fill=0)
-            draw.text((28, y + 18), f"ACTIVE RWY {weather.active_rwy}  ({weather.circuit_dir} SOUTH CIRCUIT)", fill=255, font=self.f_b_lg)
+            draw.text((28, y + 18), f"INFO {weather.atis_phonetic.upper()} ({weather.atis_letter})  •  RWY {weather.active_rwy} ({weather.circuit_dir} SOUTH)", fill=255, font=self.f_b_lg)
             draw.text((28, y + 60), "ATIS 120.730   DEL 123.680   TWR 135.180   ELEV -13 FT", fill=255, font=self.f_mono)
             y2 = y + 124
 

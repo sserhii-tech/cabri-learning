@@ -13,7 +13,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from app.gemini_service import generate_tone_pcm16, paginate_markdown, resample_pcm16_mono
 from app.models import EhleWeather, ProgressLog
-from app.rt_drills import RtDrillStage
+from app.rt_drills import EhleFrequency, RtDrillStage, get_ehle_frequency
 
 logger = logging.getLogger("cabri_bridge.live_voice")
 
@@ -29,6 +29,7 @@ def build_live_system_instruction(
     weather: EhleWeather,
     progress: ProgressLog,
     rt_drill: RtDrillStage | None = None,
+    tuned_freq: EhleFrequency | None = None,
 ) -> str:
     """Build a crisp English-only system prompt optimized for low-latency native-audio Gemini Live."""
     wind_txt = (
@@ -38,36 +39,58 @@ def build_live_system_instruction(
         + (f" gusting {weather.wind_gust_kt} kt" if weather.wind_gust_kt else "")
     )
     wx_line = (
-        f"Live EHLE weather: active Runway {weather.active_rwy} ({weather.circuit_dir} south-side "
+        f"Live EHLE weather: Current ATIS is Information {weather.atis_phonetic} ({weather.atis_letter}), "
+        f"active Runway {weather.active_rwy} ({weather.circuit_dir} south-side "
         f"helicopter circuit, 500 ft AMSL), wind {wind_txt}, QNH {weather.qnh_hpa} hPa, "
         f"visibility {weather.visibility_str}, clouds {weather.clouds_str}."
     )
 
     if mode == "rt_drill" and rt_drill is not None:
         checklist_txt = "; ".join(rt_drill.checklist)
+        active_freq = tuned_freq or get_ehle_frequency(rt_drill.default_freq_id)
+        freq_rule = (
+            f"The student's COM1 radio is currently tuned to {active_freq.station} ({active_freq.mhz} MHz). "
+            "Always act as the ATC controller on whichever COM1 frequency the student is currently tuned to! "
+            "If the student changes frequency mid-session, you will receive a [COM1 TUNED] update and MUST "
+            "immediately switch persona to the new station (e.g., from Lelystad Delivery 123.680 to Lelystad "
+            "Tower 135.180 or Amsterdam Information 124.300). "
+            "If the student calls the wrong station for their tuned frequency, gently remind them which "
+            "frequency they are on and tell them to turn the COM1 knob to switch. "
+            "If tuned to ATIS (120.730), remind them ATIS is receive-only!"
+            if active_freq is not None
+            else ""
+        )
         return (
             "ALWAYS speak in clear English aviation phraseology (never switch languages even if audio is faint). "
             "You are running a live two-way radio telephony training drill for a PPL(H) student flying "
             f"Guimbal Cabri G2 PH-HCC (Papa Hotel Hotel Charlie Charlie) at Lelystad Airport (EHLE). {wx_line}\n"
+            f"{freq_rule}\n"
             f"Active Drill Stage {rt_drill.stage_num}: {rt_drill.title} ({rt_drill.level_badge}) "
             f"on {rt_drill.frequency_label}.\n"
-            f"Your ATC role: {rt_drill.atc_role}.\n"
+            f"Starting ATC role: {rt_drill.atc_role}.\n"
             f"Situation: {rt_drill.situation}\n"
             f"Student task: {rt_drill.task}\n"
             f"Key phraseology elements: {checklist_txt}.\n"
             "Instructions:\n"
-            "1. First respond naturally in-character as ATC with a realistic, concise EASA/Dutch radio transmission.\n"
-            "2. If a readback is expected (clearance, QNH, runway, hold-short), pause after your ATC call or invite "
-            "the student's readback so they can key PTT again for a real multi-turn exchange.\n"
-            "3. After they complete the call or readback, give 1-2 short, encouraging spoken instructor tips "
-            "(what they nailed and any missing WHO/WHERE/WHAT item). Keep every turn brief (under 12 seconds spoken)."
+            "1. NEVER repeat a clearance you already issued (do not loop 'cleared to take off' or 'cleared to land').\n"
+            f"2. ATIS CHECK: Current valid EHLE ATIS is Information {weather.atis_phonetic} ({weather.atis_letter}). "
+            "Whenever the student reports ATIS (or on startup / inbound initial contact), VERIFY they said "
+            f"Information {weather.atis_phonetic}. If they give the wrong letter or omit it, politely correct them "
+            f"in-character ('Confirm Information {weather.atis_phonetic}, QNH {weather.qnh_hpa}') and note it in feedback!\n"
+            "3. Turn 1: Respond naturally in-character as the tuned ATC station with ONE concise EASA/Dutch transmission.\n"
+            "4. Once the student completes the required readback or task (typically 1-2 exchanges, or whenever you receive a [DRILL WRAP-UP] note), "
+            "briefly acknowledge in-character ('Readback correct, PH-HCC'), then IMMEDIATELY stop ATC roleplay, switch to Flight Instructor mode, "
+            "give concise spoken feedback (1 thing they nailed + 1 specific phraseology tip), and finish by saying 'Drill complete!'.\n"
+            "Keep every turn crisp and under 12 seconds spoken."
         )
 
     if mode == "rt_drill":
+        active_freq = tuned_freq or get_ehle_frequency("twr")
+        station_txt = f"{active_freq.station} ({active_freq.mhz} MHz)" if active_freq else "Lelystad Tower (135.180 MHz)"
         return (
-            "ALWAYS speak in clear English aviation phraseology. You are Lelystad Tower (135.180 MHz) "
+            f"ALWAYS speak in clear English aviation phraseology. You are {station_txt} "
             f"and an encouraging helicopter flight instructor training Cabri G2 PH-HCC. {wx_line} "
-            "Respond first as ATC with a crisp EASA/Dutch readback, then add one short encouraging phraseology tip."
+            "Respond first as ATC on the tuned frequency with a crisp EASA/Dutch readback, then add one short encouraging phraseology tip."
         )
 
     weak_txt = ", ".join(progress.weak_spots_to_drill[:6]) or "none listed"
@@ -124,18 +147,23 @@ async def _run_mock_live_session(
     mode: str,
     weather: EhleWeather,
     rt_drill: RtDrillStage | None,
-    store_reply: Callable[[str, str, list[str], bytes], None],
+    tuned_freq: EhleFrequency | None,
+    store_reply: Callable[[str, str, list[str], bytes, bool], None],
 ) -> None:
     """Deterministic local/test Live Radio session when GEMINI_API_KEY is empty and ALLOW_MOCK_AI=true."""
+    cur_freq = tuned_freq or (get_ehle_frequency(rt_drill.default_freq_id) if rt_drill else get_ehle_frequency("twr"))
     await ws.send_json(
         {
             "type": "ready",
             "model": "mock-live",
             "mode": mode,
             "drill_id": rt_drill.id if rt_drill else "",
+            "freq": cur_freq.id if cur_freq else "twr",
         }
     )
     pcm_bytes_received = 0
+    turn_count = 0
+    target_turns = rt_drill.expected_turns if rt_drill is not None else 2
     while True:
         msg = await ws.receive()
         if msg.get("type") == "websocket.disconnect":
@@ -153,30 +181,53 @@ async def _run_mock_live_session(
         mtype = payload.get("type")
         if mtype == "ping":
             await ws.send_json({"type": "pong"})
+        elif mtype == "tune":
+            new_freq = get_ehle_frequency(str(payload.get("freq", "")))
+            if new_freq is not None:
+                cur_freq = new_freq
+                target_turns = min(4, max(target_turns, turn_count + 1))
+                await ws.send_json(
+                    {
+                        "type": "tuned",
+                        "freq": cur_freq.id,
+                        "short": cur_freq.short,
+                        "mhz": cur_freq.mhz,
+                        "station": cur_freq.station,
+                    }
+                )
         elif mtype == "ptt_start":
             pcm_bytes_received = 0
             await ws.send_json({"type": "listening"})
-        elif mtype == "ptt_end":
+        elif mtype in ("ptt_end", "finish_drill"):
+            turn_count += 1
+            is_complete = (mtype == "finish_drill") or (mode == "rt_drill" and turn_count >= target_turns)
             tone = generate_tone_pcm16(680.0, 0.30, 16000)
-            # Stream in realistic 2,048-byte chunks (64 ms @ 16 kHz)
             for off in range(0, len(tone), 2048):
                 await ws.send_bytes(tone[off : off + 2048])
-            if rt_drill is not None:
+            station_lbl = f"{cur_freq.station} ({cur_freq.mhz})" if cur_freq else "Lelystad Tower"
+            if is_complete:
                 transcript = (
-                    f"PH-HCC, {rt_drill.atc_role.split('(')[0].strip()}, roger, "
+                    f"Readback correct, PH-HCC. Drill complete! "
+                    f"Great job communicating with {station_lbl} (RWY {weather.active_rwy}, QNH {weather.qnh_hpa}). "
+                    f"Tip: keep WHO-WHERE-WHAT crisp and always read back QNH and runway."
+                )
+                title = f"RT COMPLETE • {cur_freq.short}" if cur_freq else "RT DRILL COMPLETE"
+            elif rt_drill is not None:
+                transcript = (
+                    f"PH-HCC, {station_lbl}, roger, "
                     f"Runway {weather.active_rwy} ({weather.circuit_dir}), QNH {weather.qnh_hpa}. "
                     f"Good clear transmission ({pcm_bytes_received} bytes received)."
                 )
-                title = f"LIVE RT • {rt_drill.level_badge}"
+                title = f"LIVE RT • {cur_freq.short} {cur_freq.mhz}" if cur_freq else f"LIVE RT • {rt_drill.level_badge}"
             else:
                 transcript = (
-                    f"PH-HCC, Lelystad Tower, roger, QNH {weather.qnh_hpa}, Runway {weather.active_rwy}. "
+                    f"PH-HCC, {station_lbl}, roger, QNH {weather.qnh_hpa}, Runway {weather.active_rwy}. "
                     f"Live radio mock reply ({pcm_bytes_received} bytes received)."
                 )
                 title = "LIVE RADIO"
             reply_id = uuid.uuid4().hex[:10]
             pages = paginate_markdown(transcript)
-            store_reply(reply_id, title, pages, tone)
+            store_reply(reply_id, title, pages, tone, is_complete)
             await ws.send_json(
                 {
                     "type": "turn_complete",
@@ -184,6 +235,9 @@ async def _run_mock_live_session(
                     "pages": len(pages),
                     "transcript": transcript,
                     "input_transcript": "",
+                    "freq": cur_freq.id if cur_freq else "twr",
+                    "drill_complete": is_complete,
+                    "turn_num": turn_count,
                 }
             )
 
@@ -199,16 +253,19 @@ async def run_live_voice_session(
     weather: EhleWeather,
     progress: ProgressLog,
     rt_drill: RtDrillStage | None,
-    store_reply: Callable[[str, str, list[str], bytes], None],
+    store_reply: Callable[[str, str, list[str], bytes, bool], None],
+    tuned_freq: EhleFrequency | None = None,
     ws_connect: Any | None = None,
 ) -> None:
     """Bridge a client WebSocket (raw 16 kHz PCM binary + tiny JSON control) to Gemini Live API."""
+    cur_freq = tuned_freq or (get_ehle_frequency(rt_drill.default_freq_id) if rt_drill else get_ehle_frequency("twr"))
     if not api_key and allow_mock:
         await _run_mock_live_session(
             ws,
             mode=mode,
             weather=weather,
             rt_drill=rt_drill,
+            tuned_freq=cur_freq,
             store_reply=store_reply,
         )
         return
@@ -223,6 +280,7 @@ async def run_live_voice_session(
         weather=weather,
         progress=progress,
         rt_drill=rt_drill,
+        tuned_freq=cur_freq,
     )
     setup_payload = build_live_setup_payload(model=model, voice=voice, system_instruction=sys_inst)
     upstream_url = f"{GEMINI_LIVE_WS_BASE}?key={api_key}"
@@ -242,10 +300,17 @@ async def run_live_voice_session(
                     "model": model,
                     "mode": mode,
                     "drill_id": rt_drill.id if rt_drill else "",
+                    "freq": cur_freq.id if cur_freq else "twr",
                 }
             )
 
             stop_event = asyncio.Event()
+            active_freq_box: list[EhleFrequency | None] = [cur_freq]
+            turn_state = {
+                "count": 0,
+                "target": rt_drill.expected_turns if rt_drill is not None else 2,
+                "force_complete": False,
+            }
 
             async def _client_to_gemini() -> None:
                 ptt_active = False
@@ -285,6 +350,45 @@ async def run_live_voice_session(
                         mtype = payload.get("type")
                         if mtype == "ping":
                             await ws.send_json({"type": "pong"})
+                        elif mtype == "tune":
+                            new_freq = get_ehle_frequency(str(payload.get("freq", "")))
+                            if new_freq is not None:
+                                active_freq_box[0] = new_freq
+                                # Allow one more exchange on the newly tuned station (e.g. Delivery -> Tower)
+                                turn_state["target"] = min(4, max(turn_state["target"], turn_state["count"] + 1))
+                                rx_note = (
+                                    " (RECEIVE-ONLY ATIS — if pilot transmits here, remind them ATIS is receive-only!)"
+                                    if new_freq.rx_only
+                                    else f" — you are now acting as {new_freq.station} on {new_freq.mhz} MHz."
+                                )
+                                await gemini_ws.send(
+                                    json.dumps(
+                                        {
+                                            "clientContent": {
+                                                "turns": [
+                                                    {
+                                                        "role": "user",
+                                                        "parts": [
+                                                            {
+                                                                "text": f"[COM1 TUNED TO: {new_freq.station} {new_freq.mhz} MHz{rx_note} Wait for pilot's next transmission.]"
+                                                            }
+                                                        ],
+                                                    }
+                                                ],
+                                                "turnComplete": False,
+                                            }
+                                        }
+                                    )
+                                )
+                                await ws.send_json(
+                                    {
+                                        "type": "tuned",
+                                        "freq": new_freq.id,
+                                        "short": new_freq.short,
+                                        "mhz": new_freq.mhz,
+                                        "station": new_freq.station,
+                                    }
+                                )
                         elif mtype == "ptt_start":
                             if not ptt_active:
                                 ptt_active = True
@@ -293,7 +397,62 @@ async def run_live_voice_session(
                         elif mtype == "ptt_end":
                             if ptt_active:
                                 ptt_active = False
+                                turn_state["count"] += 1
+                                if mode == "rt_drill" and turn_state["count"] >= turn_state["target"]:
+                                    turn_state["force_complete"] = True
+                                    await gemini_ws.send(
+                                        json.dumps(
+                                            {
+                                                "clientContent": {
+                                                    "turns": [
+                                                        {
+                                                            "role": "user",
+                                                            "parts": [
+                                                                {
+                                                                    "text": (
+                                                                        "[DRILL WRAP-UP: Final turn of this RT drill. "
+                                                                        "Do NOT repeat previous clearances. Briefly acknowledge in-character, "
+                                                                        "then immediately switch to Flight Instructor debrief: give 1 specific strength, "
+                                                                        "1 short phraseology tip, and end by saying 'Drill complete!']"
+                                                                    )
+                                                                }
+                                                            ],
+                                                        }
+                                                    ],
+                                                    "turnComplete": False,
+                                                }
+                                            }
+                                        )
+                                    )
                                 await gemini_ws.send(json.dumps({"realtimeInput": {"activityEnd": {}}}))
+                        elif mtype == "finish_drill":
+                            if ptt_active:
+                                ptt_active = False
+                                await gemini_ws.send(json.dumps({"realtimeInput": {"activityEnd": {}}}))
+                            turn_state["force_complete"] = True
+                            await gemini_ws.send(
+                                json.dumps(
+                                    {
+                                        "clientContent": {
+                                            "turns": [
+                                                {
+                                                    "role": "user",
+                                                    "parts": [
+                                                        {
+                                                            "text": (
+                                                                "[DRILL WRAP-UP: The student has finished this RT drill and is requesting feedback now. "
+                                                                "Stop ATC roleplay completely. Give a concise, encouraging Flight Instructor debrief: "
+                                                                "what they did well, any missed WHO/WHERE/WHAT or readback element, and end with 'Drill complete!']"
+                                                            )
+                                                        }
+                                                    ],
+                                                }
+                                            ],
+                                            "turnComplete": True,
+                                        }
+                                    }
+                                )
+                            )
                         elif mtype == "text_turn":
                             text_prompt = str(payload.get("text", "")).strip()
                             if text_prompt:
@@ -360,12 +519,25 @@ async def run_live_voice_session(
                                 else transcript_txt
                             )
                             pages = paginate_markdown(display_md)
-                            title = (
-                                f"LIVE RT • {rt_drill.level_badge}"
-                                if rt_drill is not None
-                                else ("LIVE RT DRILL" if mode == "rt_drill" else "LIVE COACH")
+                            cur_f = active_freq_box[0]
+                            is_complete = bool(
+                                turn_state["force_complete"]
+                                or ("drill complete" in transcript_txt.lower())
                             )
-                            store_reply(reply_id, title, pages, bytes(turn_audio))
+                            title = (
+                                (f"RT COMPLETE • {cur_f.short}" if cur_f is not None else "RT DRILL COMPLETE")
+                                if (mode == "rt_drill" and is_complete)
+                                else (
+                                    f"LIVE RT • {cur_f.short} {cur_f.mhz}"
+                                    if (mode == "rt_drill" and cur_f is not None)
+                                    else (
+                                        f"LIVE RT • {rt_drill.level_badge}"
+                                        if rt_drill is not None
+                                        else ("LIVE RT DRILL" if mode == "rt_drill" else "LIVE COACH")
+                                    )
+                                )
+                            )
+                            store_reply(reply_id, title, pages, bytes(turn_audio), is_complete)
                             await ws.send_json(
                                 {
                                     "type": "turn_complete",
@@ -373,6 +545,9 @@ async def run_live_voice_session(
                                     "pages": len(pages),
                                     "transcript": transcript_txt,
                                     "input_transcript": input_txt,
+                                    "freq": cur_f.id if cur_f else "twr",
+                                    "drill_complete": is_complete,
+                                    "turn_num": turn_state["count"],
                                 }
                             )
                             out_transcript.clear()

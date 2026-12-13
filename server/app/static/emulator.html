@@ -648,12 +648,12 @@ async function handleSoftkey(idx) {
     if (idx === 3) { state.orientation = "portrait"; state.cursor = 0; await fetchScreen("kneepad"); }
   } else if (state.screen === "comms") {
     if (idx === 0) { state.orientation = "landscape"; await fetchScreen("ehle_atis"); }
-    if (idx === 1) { state.rtMode = true; state.orientation = "portrait"; state.page = 0; state.cursor = 0; await fetchScreen("rt_drill"); }
+    if (idx === 1) { state.rtMode = true; state.orientation = "portrait"; state.page = 0; state.cursor = RT_DEFAULT_FREQ_IDX[0]; await fetchScreen("rt_drill"); }
     if (idx === 2) { state.orientation = "landscape"; await fetchScreen("ehle_circuit"); }
     if (idx === 3) { state.orientation = "portrait"; state.cursor = 0; await fetchScreen("home"); }
   } else if (state.screen === "rt_drill") {
-    if (idx === 0 && state.page > 0) { state.page--; await fetchScreen("rt_drill"); }
-    if (idx === 1 && state.page + 1 < state.totalPages) { state.page++; await fetchScreen("rt_drill"); }
+    if (idx === 0 && state.page > 0) { state.page--; state.cursor = RT_DEFAULT_FREQ_IDX[state.page] ?? 2; closeLiveWs(); await fetchScreen("rt_drill"); }
+    if (idx === 1 && state.page + 1 < state.totalPages) { state.page++; state.cursor = RT_DEFAULT_FREQ_IDX[state.page] ?? 2; closeLiveWs(); await fetchScreen("rt_drill"); }
     if (idx === 2) {
       if (state.offline) { log("Wi-Fi required for spoken RT example."); return; }
       stopPcmAudio();
@@ -843,9 +843,47 @@ async function handleSoftkey(idx) {
     if (idx === 3) { state.orientation = "portrait"; state.page = 0; await fetchScreen("home"); }
   } else if (state.screen === "ptt") {
     if (idx === 0) await playPcmAudio(state.audioId);
-    if (idx === 1 && state.page + 1 < state.totalPages) { state.page++; await fetchScreen("ptt"); }
-    if (idx === 2) { state.rtMode = !state.rtMode; log(`PTT Mode -> ${state.rtMode ? "EHLE RT Drill" : "Coach Q&A"}`); }
-    if (idx === 3) { state.orientation = "portrait"; await fetchScreen("home"); }
+    if (idx === 1) {
+      if (state.page + 1 < state.totalPages) {
+        state.page++;
+        await fetchScreen("ptt");
+      } else if (state.rtDrillComplete) {
+        state.rtDrillComplete = false;
+        state.rtStageIdx = Math.min(RT_DRILL_IDS.length - 1, (state.rtStageIdx || 0) + 1);
+        state.page = state.rtStageIdx;
+        state.cursor = RT_DEFAULT_FREQ_IDX[state.page] ?? 2;
+        closeLiveWs();
+        await fetchScreen("rt_drill");
+      }
+    }
+    if (idx === 2) {
+      if (state.rtDrillComplete) {
+        state.rtDrillComplete = false;
+        state.page = state.rtStageIdx || 0;
+        state.cursor = RT_DEFAULT_FREQ_IDX[state.page] ?? 2;
+        closeLiveWs();
+        await fetchScreen("rt_drill");
+      } else if (liveWs && liveWs.readyState === WebSocket.OPEN && liveWsReady) {
+        state.busy = true;
+        bezelEl.classList.add("busy");
+        pttBtn.classList.add("thinking");
+        liveWs.send(JSON.stringify({ type: "finish_drill" }));
+        log("[LIVE WS] Requesting final drill grade & feedback...");
+      } else {
+        state.rtMode = !state.rtMode;
+        log(`PTT Mode -> ${state.rtMode ? "EHLE RT Drill" : "Coach Q&A"}`);
+      }
+    }
+    if (idx === 3) {
+      state.orientation = "portrait";
+      if (state.rtMode) {
+        state.page = state.rtStageIdx || 0;
+        state.cursor = RT_DEFAULT_FREQ_IDX[state.page] ?? 2;
+        await fetchScreen("rt_drill");
+      } else {
+        await fetchScreen("home");
+      }
+    }
   } else {
     state.orientation = "portrait";
     await fetchScreen("home");
@@ -940,8 +978,9 @@ function encoderMenuSize(screenId) {
   if (screenId === "home") return 6;
   if (screenId === "kneepad") return 5;
   if (screenId === "comms" || screenId === "sim_practice") return 4;
+  if (screenId === "rt_drill") return EHLE_FREQ_IDS.length;
   if (screenId === "checklist") return Math.max(1, state.totalPages);
-  if (screenId === "lesson" || screenId === "ptt" || screenId === "msfs_debrief" || screenId === "mission" || screenId === "rt_drill") return 0;
+  if (screenId === "lesson" || screenId === "ptt" || screenId === "msfs_debrief" || screenId === "mission") return 0;
   if (screenId === "idle") return 0;
   return 4;
 }
@@ -957,6 +996,13 @@ function handleEncoderTurn(delta) {
   const menuSize = encoderMenuSize(state.screen);
   if (menuSize > 0) {
     state.cursor = (state.cursor + delta + menuSize) % menuSize;
+    if (state.screen === "rt_drill") {
+      const fId = EHLE_FREQ_IDS[state.cursor] || "twr";
+      if (liveWs && liveWs.readyState === WebSocket.OPEN && liveWsReady) {
+        liveWs.send(JSON.stringify({ type: "tune", freq: fId }));
+      }
+      log(`[COM1] Tuned to ${fId.toUpperCase()}`);
+    }
     fetchScreen(state.screen);
     return;
   }
@@ -1024,7 +1070,16 @@ document.getElementById("encPush").addEventListener("click", () => {
     } else if (state.screen === "msfs_debrief") {
       await handleSoftkey(2);
     } else if (state.screen === "rt_drill") {
-      await handleSoftkey(2);
+      if (state.cursor === 0) {
+        if (state.offline) { log("Wi-Fi required for ATIS audio."); return; }
+        stopPcmAudio();
+        drawEinkLoadingBanner("Playing EHLE ATIS...");
+        const data = await (await fetch(apiUrl("/api/v1/ehle/atis?include_audio=true"), { headers: authHeaders() })).json();
+        await playPcmAudio(data.audio_id);
+        await fetchScreen("rt_drill");
+      } else {
+        await handleSoftkey(2);
+      }
     } else if (state.screen === "ptt") {
       await handleSoftkey(0);
     } else {
@@ -1142,6 +1197,8 @@ const RT_DRILL_IDS = [
   "final_landing_readback", "leaving_circuit_info", "inbound_join_atis",
   "go_around_final", "say_again_traffic", "pan_pan_urgency", "mayday_engine_failure",
 ];
+const EHLE_FREQ_IDS = ["atis", "del", "twr", "info", "guard"];
+const RT_DEFAULT_FREQ_IDX = [1, 1, 2, 2, 2, 3, 2, 2, 2, 2, 2];
 
 // Live Radio WebSocket streaming state (Gemini Live 16kHz PCM relay)
 let liveWs = null, liveWsKey = "", liveWsReady = false, liveAudioCtx = null;
@@ -1185,14 +1242,16 @@ function playLivePcmChunk(arrayBuf) {
   liveNextPlayTime += buf.duration;
 }
 
-async function ensureLiveWs(mode, drillId) {
+async function ensureLiveWs(mode, drillId, freqId = "") {
   const key = `${mode}|${drillId || ""}|${state.activeProfileId}|${tokenInput.value.trim()}`;
   if (liveWs && liveWs.readyState === WebSocket.OPEN && liveWsReady && liveWsKey === key) {
+    if (freqId) liveWs.send(JSON.stringify({ type: "tune", freq: freqId }));
     return true;
   }
   closeLiveWs();
   const qs = new URLSearchParams({ mode, token: tokenInput.value.trim() });
   if (drillId) qs.set("drill_id", drillId);
+  if (freqId) qs.set("freq", freqId);
   if (state.activeProfileId) qs.set("profile", state.activeProfileId);
 
   return new Promise((resolve) => {
@@ -1220,14 +1279,18 @@ async function ensureLiveWs(mode, drillId) {
           pttBtn.classList.remove("thinking");
           bezelEl.classList.remove("busy");
           state.busy = false;
-          log(`[LIVE WS] ATC: ${msg.transcript}`);
+          if (msg.drill_complete) {
+            state.rtDrillComplete = true;
+            playChime("complete");
+            closeLiveWs();
+          }
+          log(`[LIVE WS] ${msg.drill_complete ? "[DRILL COMPLETE] " : ""}ATC: ${msg.transcript}`);
           if (msg.reply_id) {
+            if (state.screen === "rt_drill") state.rtStageIdx = state.page;
             state.replyId = msg.reply_id;
             state.audioId = `live_${msg.reply_id}`;
-            if (state.screen !== "rt_drill") {
-              state.page = 0;
-              await fetchScreen("ptt");
-            }
+            state.page = 0;
+            await fetchScreen("ptt");
           }
         } else if (msg.type === "error") {
           log(`[LIVE WS] Error: ${msg.message}`);
@@ -1263,8 +1326,9 @@ async function startPtt() {
   if (useLiveWs) {
     const mode = (state.rtMode || state.screen === "rt_drill" || state.screen === "comms") ? "rt_drill" : "coach";
     const drillId = state.screen === "rt_drill" ? (RT_DRILL_IDS[state.page] || "rt_basics") : "";
-    log("[LIVE WS] Keyed — streaming 16kHz PCM...");
-    const ok = await ensureLiveWs(mode, drillId);
+    const freqId = state.screen === "rt_drill" ? (EHLE_FREQ_IDS[state.cursor] || "twr") : "";
+    log(`[LIVE WS] Keyed (${freqId ? freqId.toUpperCase() : mode}) — streaming 16kHz PCM...`);
+    const ok = await ensureLiveWs(mode, drillId, freqId);
     if (ok && pttKeyed && liveWs && liveWs.readyState === WebSocket.OPEN) {
       try {
         liveMicStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, sampleRate: 16000 } });
@@ -1379,7 +1443,10 @@ async function stopPtt() {
     }
     const mode = (state.rtMode || state.screen === "rt_drill" || state.screen === "comms") ? "rt_drill" : "coach";
     const qs = new URLSearchParams({ mode });
-    if (state.screen === "rt_drill") qs.set("drill_id", RT_DRILL_IDS[state.page] || "rt_basics");
+    if (state.screen === "rt_drill") {
+      qs.set("drill_id", RT_DRILL_IDS[state.page] || "rt_basics");
+      qs.set("freq", EHLE_FREQ_IDS[state.cursor] || "twr");
+    }
     if (state.screen === "msfs_debrief") qs.set("flight_index", String(state.page));
     const resp = await fetch(apiUrl(`/api/v1/voice/ptt?${qs.toString()}`), {
       method: "POST",

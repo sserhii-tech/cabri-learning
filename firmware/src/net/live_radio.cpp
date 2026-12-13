@@ -38,9 +38,12 @@ bool LiveRadioClient::parseBridgeUrl(const String& bridgeUrl, bool& outSsl, Stri
 }
 
 bool LiveRadioClient::ensureConnected(const TabletConfig& cfg, const String& mode,
-                                      const String& drillId, uint32_t timeoutMs) {
+                                      const String& drillId, uint32_t timeoutMs, const String& freqId) {
   String key = cfg.bridgeUrl + "|" + cfg.profileId + "|" + mode + "|" + drillId;
   if (active_ && connected_ && ready_ && sessionKey_ == key) {
+    if (!freqId.isEmpty()) {
+      sendTune(freqId);
+    }
     return true;
   }
 
@@ -56,6 +59,7 @@ bool LiveRadioClient::ensureConnected(const TabletConfig& cfg, const String& mod
 
   String path = basePath + "/api/v1/voice/live?mode=" + mode;
   if (!drillId.isEmpty()) path += "&drill_id=" + drillId;
+  if (!freqId.isEmpty()) path += "&freq=" + freqId;
   if (!cfg.profileId.isEmpty()) path += "&profile=" + cfg.profileId;
 
   extraHeaders_ = "";
@@ -74,15 +78,15 @@ bool LiveRadioClient::ensureConnected(const TabletConfig& cfg, const String& mod
   active_ = true;
 
   ws_.onEvent([this](WStype_t t, uint8_t* p, size_t l) { onWsEvent(t, p, l); });
-  if (!extraHeaders_.isEmpty()) {
-    ws_.setExtraHeaders(extraHeaders_.c_str());
-  }
-  ws_.setReconnectInterval(60000); // Avoid aggressive background reconnects; we manage lifecycle explicitly
+  ws_.setReconnectInterval(200); // NOTE: WebSocketsClient skips connect while millis() < reconnectInterval!
 
   if (useSsl) {
-    ws_.beginSSL(host.c_str(), port, path.c_str());
+    ws_.beginSSL(host.c_str(), port, path.c_str(), "", "");
   } else {
-    ws_.begin(host.c_str(), port, path.c_str());
+    ws_.begin(host.c_str(), port, path.c_str(), "");
+  }
+  if (!extraHeaders_.isEmpty()) {
+    ws_.setExtraHeaders(extraHeaders_.c_str());
   }
 
   uint32_t t0 = millis();
@@ -92,8 +96,9 @@ bool LiveRadioClient::ensureConnected(const TabletConfig& cfg, const String& mod
   }
 
   if (!ready_) {
-    DebugLog::logf("[LIVE] WS connect failed/timeout after %lu ms (%s:%u)",
-                   static_cast<unsigned long>(millis() - t0), host.c_str(), port);
+    DebugLog::logf("[LIVE] WS connect failed/timeout after %lu ms (%s:%u, conn=%d err=%d)",
+                   static_cast<unsigned long>(millis() - t0), host.c_str(), port,
+                   connected_ ? 1 : 0, turnError_ ? 1 : 0);
     disconnect();
     return false;
   }
@@ -126,6 +131,15 @@ void LiveRadioClient::loop() {
   }
 }
 
+bool LiveRadioClient::sendTune(const String& freqId) {
+  if (!isReady() || freqId.isEmpty()) return false;
+  String msg = "{\"type\":\"tune\",\"freq\":\"" + freqId + "\"}";
+  bool sent = ws_.sendTXT(msg);
+  ws_.loop();
+  DebugLog::logf("[LIVE] COM1 tuned -> %s (sent=%d)", freqId.c_str(), sent ? 1 : 0);
+  return sent;
+}
+
 bool LiveRadioClient::startPttTurn() {
   if (!isReady()) return false;
   String msg = "{\"type\":\"ptt_start\"}";
@@ -144,6 +158,18 @@ bool LiveRadioClient::sendPcmChunk(const int16_t* samples, size_t sampleCount) {
 LiveTurnResult LiveRadioClient::finishTurnAndPlay(AudioEngine& audio,
                                                   std::function<bool()> shouldCancel,
                                                   uint32_t maxWaitMs) {
+  return sendControlAndPlay("{\"type\":\"ptt_end\"}", audio, std::move(shouldCancel), maxWaitMs);
+}
+
+LiveTurnResult LiveRadioClient::finishDrillAndPlay(AudioEngine& audio,
+                                                   std::function<bool()> shouldCancel,
+                                                   uint32_t maxWaitMs) {
+  return sendControlAndPlay("{\"type\":\"finish_drill\"}", audio, std::move(shouldCancel), maxWaitMs);
+}
+
+LiveTurnResult LiveRadioClient::sendControlAndPlay(const String& jsonCtrl, AudioEngine& audio,
+                                                   std::function<bool()> shouldCancel,
+                                                   uint32_t maxWaitMs) {
   curResult_ = LiveTurnResult{};
   if (!isReady()) {
     curResult_.errorMessage = "WS not connected";
@@ -156,10 +182,10 @@ LiveTurnResult LiveRadioClient::finishTurnAndPlay(AudioEngine& audio,
   turnError_ = false;
   lastAudioRxMs_ = millis();
 
-  String endMsg = "{\"type\":\"ptt_end\"}";
-  if (!ws_.sendTXT(endMsg)) {
+  String msg = jsonCtrl;
+  if (!ws_.sendTXT(msg)) {
     activeAudio_ = nullptr;
-    curResult_.errorMessage = "Failed to send ptt_end";
+    curResult_.errorMessage = "Failed to send WS control";
     return curResult_;
   }
 
@@ -191,15 +217,20 @@ void LiveRadioClient::onWsEvent(WStype_t type, uint8_t* payload, size_t length) 
   switch (type) {
     case WStype_CONNECTED:
       connected_ = true;
+      DebugLog::logf("[LIVE] WS TCP/TLS connected (awaiting ready...)");
       break;
 
     case WStype_DISCONNECTED:
+      DebugLog::logf("[LIVE] WS disconnected: %.*s", static_cast<int>(length),
+                     payload ? reinterpret_cast<const char*>(payload) : "");
       connected_ = false;
       ready_ = false;
       turnError_ = true;
       break;
 
     case WStype_ERROR:
+      DebugLog::logf("[LIVE] WS error: %.*s", static_cast<int>(length),
+                     payload ? reinterpret_cast<const char*>(payload) : "");
       turnError_ = true;
       break;
 
@@ -226,6 +257,7 @@ void LiveRadioClient::onWsEvent(WStype_t type, uint8_t* payload, size_t length) 
         curResult_.replyId = doc["reply_id"] | "";
         curResult_.pages = max(1, static_cast<int>(doc["pages"] | 1));
         curResult_.transcript = doc["transcript"] | "";
+        curResult_.drillComplete = doc["drill_complete"] | false;
         turnComplete_ = true;
       } else if (mtype == "error") {
         curResult_.errorMessage = doc["message"] | "Live voice error";

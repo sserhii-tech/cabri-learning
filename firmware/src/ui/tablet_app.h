@@ -113,6 +113,7 @@ class TabletApp {
   static constexpr int NUM_CHECKLISTS = 8;
   static constexpr int NUM_MISSIONS = 9;
   static constexpr int NUM_RT_DRILLS = 11;
+  static constexpr int NUM_RT_FREQS = 5;
 
   TabletConfig cfg_;
   ConfigStore store_;
@@ -131,6 +132,7 @@ class TabletApp {
   bool currentFrameIsLandscape_ = false;
   bool pendingArmGiftSleep_ = false;
   uint32_t lastActivityMs_ = 0;
+  uint32_t lastLiveWarmAttemptMs_ = 0;
 
   // Navigation cursors & paging
   int homeCursor_ = 0;       // 0..5
@@ -141,6 +143,7 @@ class TabletApp {
   int totalPages_ = 1;
   int currentLessonDay_ = 1;
   int rtDrillIdx_ = 0;
+  int rtFreqIdx_ = 1; // 0=ATIS, 1=DEL, 2=TWR, 3=INFO, 4=GRD
   bool lessonIsOffline_ = false;
 
   // Quiz state
@@ -166,6 +169,7 @@ class TabletApp {
   String pttAudioId_;
   int pttPage_ = 0;
   int pttTotalPages_ = 1;
+  bool pttDrillComplete_ = false;
 
   // MSFS Live Coach state
   std::vector<CoachScenario> coachScenarios_;

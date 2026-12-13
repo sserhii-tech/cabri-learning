@@ -4,7 +4,7 @@ import re
 import struct
 import httpx
 from app.models import EhleWeather, LessonData, MissionEvaluation, MsfsFlightDebrief, ProgressLog, QuizData, QuizQuestion
-from app.rt_drills import RtDrillStage
+from app.rt_drills import EhleFrequency, RtDrillStage
 
 
 def extract_quiz_json(text: str) -> QuizData:
@@ -246,7 +246,12 @@ class GeminiCoachService:
             "kneeboard and synthesizes quickly to speech."
         )
         if weather is not None:
-            base += f"\n\nLive EHLE METAR:\n{_format_ehle_weather(weather)}"
+            base += (
+                f"\n\nLive EHLE METAR (Current ATIS: Information {weather.atis_phonetic} [{weather.atis_letter}]):\n"
+                f"{_format_ehle_weather(weather)}\n"
+                f"Verify that the student reports Information {weather.atis_phonetic} whenever ATIS is expected; "
+                "if they report the wrong letter or omit it, correct them in-character and in Coaching Tips."
+            )
         return base
 
     def _build_system_prompt(
@@ -390,6 +395,7 @@ class GeminiCoachService:
         mission_eval: MissionEvaluation | None = None,
         weather: EhleWeather | None = None,
         rt_drill: RtDrillStage | None = None,
+        tuned_freq: EhleFrequency | None = None,
     ) -> tuple[str, list[str]]:
         if not self.api_key and self.allow_mock:
             if mode == "rt_drill":
@@ -400,17 +406,18 @@ class GeminiCoachService:
                 )
                 circ = "left-hand" if rwy == "05" else "right-hand"
                 qnh = weather.qnh_hpa if weather else 1018
+                station_lbl = f"{tuned_freq.station} {tuned_freq.mhz}" if tuned_freq else None
                 if rt_drill is not None:
                     reply = (
                         f"## {rt_drill.title}\n"
-                        f"ATC ({rt_drill.frequency_label}): 'PH-HCC, roger, QNH {qnh}, Runway {rwy} ({circ}).'\n\n"
+                        f"ATC ({station_lbl or rt_drill.frequency_label}): 'PH-HCC, roger, QNH {qnh}, Runway {rwy} ({circ}).'\n\n"
                         "## Phraseology Tip\n"
                         f"- Good structure (Who, Where, What). Target example: {rt_drill.example_call}"
                     )
                 else:
                     reply = (
-                        "## EHLE Tower Readback (135.180)\n"
-                        f"'PH-HCC, Lelystad Tower, roger, join {circ} downwind Runway {rwy}, report final, QNH {qnh}.'\n\n"
+                        f"## {station_lbl or 'EHLE Tower Readback (135.180)'}\n"
+                        f"'PH-HCC, {station_lbl or 'Lelystad Tower'}, roger, join {circ} downwind Runway {rwy}, report final, QNH {qnh}.'\n\n"
                         "## Phraseology Tip\n"
                         "- Good callsign & position. Always include QNH readback and south-side circuit direction."
                     )
@@ -455,20 +462,27 @@ class GeminiCoachService:
         else:
             if mode == "rt_drill" and rt_drill is not None:
                 checklist_txt = "; ".join(rt_drill.checklist)
+                freq_ctx = (
+                    f"COM1 tuned to {tuned_freq.station} ({tuned_freq.mhz} MHz). "
+                    f"Act as {tuned_freq.station} ({tuned_freq.mhz} MHz). "
+                    if tuned_freq is not None
+                    else f"Act as {rt_drill.atc_role}. "
+                )
                 mode_hint = (
                     f"The student pilot (flying Cabri G2 PH-HCC) is practicing RT Drill Stage {rt_drill.stage_num}: "
-                    f"'{rt_drill.title}' ({rt_drill.level_badge}) on {rt_drill.frequency_label}. "
+                    f"'{rt_drill.title}' ({rt_drill.level_badge}) on {rt_drill.frequency_label}. {freq_ctx}"
                     f"Situation: {rt_drill.situation} Task: {rt_drill.task} "
                     f"Expected elements: {checklist_txt}. "
-                    f"First, respond in-character as {rt_drill.atc_role} with a realistic, concise EASA/Dutch ATC "
+                    f"First, respond in-character with a realistic, concise EASA/Dutch ATC "
                     f"response directly to what the student said. "
                     f"Second, add a short '## Coaching Tips' section with 2-3 encouraging bullets: what they nailed, "
                     f"any missing WHO/WHERE/WHAT or readback item, and a crisp 1-line model phraseology if helpful. "
                     f"Keep the whole response concise for an 800x480 e-ink screen."
                 )
             elif mode == "rt_drill":
+                station_ctx = f"{tuned_freq.station} ({tuned_freq.mhz} MHz)" if tuned_freq else "Lelystad Tower (135.180 MHz)"
                 mode_hint = (
-                    "The student is practicing an EASA/Dutch Lelystad (EHLE) radio call in Cabri G2 PH-HCC. "
+                    f"The student is practicing an EASA/Dutch Lelystad (EHLE) radio call in Cabri G2 PH-HCC tuned to {station_ctx}. "
                     "Respond first with a realistic ATC readback, then 2 concise bullet coaching tips."
                 )
             else:
