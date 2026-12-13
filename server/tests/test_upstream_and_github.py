@@ -264,3 +264,46 @@ async def test_github_sync_push_without_token_saves_local_only(tmp_path: Path):
     assert merged.next_day == 3
     saved = ProgressLog.model_validate_json(svc.local_file.read_text(encoding="utf-8"))
     assert saved == merged
+
+
+async def test_github_sync_ttl_cache_avoids_redundant_gets_and_updates_on_push(tmp_path: Path):
+    remote_progress = {
+        "completed_days": [1, 2, 3],
+        "next_day": 4,
+        "study_time_cet": "20:00",
+        "quiz_history": [],
+        "weak_spots_to_drill": ["Hover drift"],
+    }
+    encoded = base64.b64encode(json.dumps(remote_progress).encode()).decode()
+    get_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal get_calls
+        if request.method == "GET":
+            get_calls += 1
+            return httpx.Response(200, json={"sha": "sha1", "content": encoded})
+        if request.method == "PUT":
+            return httpx.Response(200, json={"content": {"sha": "sha2"}})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        svc = GithubSyncService("owner/repo", "tok", tmp_path, client=client, cache_seconds=120)
+        p1 = await svc.pull_progress(ProgressLog())
+        p2 = await svc.pull_progress(ProgressLog())
+        p3 = await svc.pull_progress(ProgressLog())
+        assert p1 == p2 == p3
+        assert get_calls == 1  # Served from TTL cache on calls 2 & 3
+
+        # force_refresh bypasses cache
+        await svc.pull_progress(ProgressLog(), force_refresh=True)
+        assert get_calls == 2
+
+        # push_progress updates cached progress immediately so next pull returns new state without extra GET
+        merged, synced = await svc.push_progress(ProgressLog(completed_days=[1, 2, 3, 4], next_day=5))
+        assert synced is True
+        assert merged.next_day == 5
+        calls_after_push = get_calls
+        p4 = await svc.pull_progress(ProgressLog())
+        assert p4.next_day == 5
+        assert get_calls == calls_after_push
+

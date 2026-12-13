@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     gemini_tts_model: str = "gemini-2.5-flash-preview-tts"
     github_repo: str = "yaroslawaalice-W/cabri-g2-coach"
     github_token: str = ""
+    github_pull_cache_seconds: int = 120
     ehle_metar_cache_seconds: int = 600
     data_dir: Path = Path("./data")
     port: int = 8742

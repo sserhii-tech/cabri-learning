@@ -218,11 +218,12 @@ async def test_gemini_uses_fast_model_and_lean_prompt_for_rt_and_primary_for_qui
         )
         rt_url, rt_body = captured[-1]
         assert "/models/gemini-3.8-flash:generateContent" in rt_url
-        assert rt_body["generationConfig"]["maxOutputTokens"] == 320
+        assert "maxOutputTokens" not in rt_body.get("generationConfig", {})
+        assert rt_body["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "LOW"
         assert "HUGE_SYLLABUS_INSTRUCTIONS_SENTINEL" not in rt_body["systemInstruction"]["parts"][0]["text"]
         assert "Lelystad Airport (EHLE)" in rt_body["systemInstruction"]["parts"][0]["text"]
 
-        # 2. Interactive Coach PTT -> also uses fast_model
+        # 2. Interactive Coach PTT -> also uses fast_model with LOW thinking and no cramped token cap
         await svc.answer_voice_ptt(
             b"RIFF0000WAVE",
             "coach",
@@ -232,7 +233,8 @@ async def test_gemini_uses_fast_model_and_lean_prompt_for_rt_and_primary_for_qui
         )
         coach_url, coach_body = captured[-1]
         assert "/models/gemini-3.8-flash:generateContent" in coach_url
-        assert coach_body["generationConfig"]["maxOutputTokens"] == 480
+        assert "maxOutputTokens" not in coach_body.get("generationConfig", {})
+        assert coach_body["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "LOW"
 
         # 3. Background Quiz generation -> uses primary high-quality model + diversity avoid_concepts
         await svc.generate_quiz(

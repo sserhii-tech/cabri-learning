@@ -1,5 +1,6 @@
 import base64
 from pathlib import Path
+import time
 import httpx
 from app.models import ProgressLog, QuizHistoryItem
 
@@ -45,6 +46,7 @@ class GithubSyncService:
         client: httpx.AsyncClient | None = None,
         github_path: str = "progress_log.json",
         sync_enabled: bool = True,
+        cache_seconds: int = 0,
     ):
         self.repo = repo
         self.token = token
@@ -52,6 +54,13 @@ class GithubSyncService:
         self.sync_enabled = sync_enabled and bool(repo)
         self.local_file = cache_dir / "progress_log.json"
         self._client = client
+        self.cache_seconds = max(0, cache_seconds)
+        self._cached_progress: ProgressLog | None = None
+        self._last_pull_ts: float | None = None
+
+    def invalidate_cache(self) -> None:
+        self._cached_progress = None
+        self._last_pull_ts = None
 
     def load_local(self, fallback: ProgressLog) -> ProgressLog:
         if self.local_file.exists():
@@ -89,11 +98,22 @@ class GithubSyncService:
         except (httpx.HTTPError, ValueError, KeyError):
             return None, None
 
-    async def pull_progress(self, fallback: ProgressLog) -> ProgressLog:
+    async def pull_progress(self, fallback: ProgressLog, force_refresh: bool = False) -> ProgressLog:
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and self.cache_seconds > 0
+            and self._cached_progress is not None
+            and self._last_pull_ts is not None
+            and (now - self._last_pull_ts) < self.cache_seconds
+        ):
+            return self._cached_progress
         local = self.load_local(fallback)
         remote, _ = await self._fetch_remote()
         merged = merge_progress(local, remote) if remote else local
         self.save_local(merged)
+        self._cached_progress = merged
+        self._last_pull_ts = now
         return merged
 
     async def push_progress(self, local_update: ProgressLog) -> tuple[ProgressLog, bool]:
@@ -102,6 +122,8 @@ class GithubSyncService:
         remote, sha = await self._fetch_remote()
         merged = merge_progress(combined, remote) if remote else combined
         self.save_local(merged)
+        self._cached_progress = merged
+        self._last_pull_ts = time.monotonic()
 
         if not self.sync_enabled or not self.token:
             return merged, False

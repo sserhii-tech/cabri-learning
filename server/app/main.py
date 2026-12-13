@@ -7,6 +7,7 @@ import struct
 import uuid
 from pathlib import Path
 from typing import Literal
+import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response
@@ -80,6 +81,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             await prefetch_mgr.stop()
+            await http_client.aclose()
 
     app = FastAPI(title="Cabri G2 E-Ink Bridge", version="0.2.0", lifespan=_lifespan)
     app.add_middleware(
@@ -91,25 +93,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         expose_headers=["X-Pixel-Format", "X-Orientation", "X-Total-Pages", "X-Audio-Id"],
     )
 
+    http_client = httpx.AsyncClient(
+        timeout=45.0,
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+    )
     renderer = EinkRenderer()
     profile_store = ProfileStore(cfg.data_dir, default_github_repo=cfg.github_repo)
-    upstream = UpstreamSyncService(cfg.github_repo, cfg.data_dir)
-    weather_svc = EhleWeatherService(cfg.data_dir, cfg.ehle_metar_cache_seconds)
+    upstream = UpstreamSyncService(cfg.github_repo, cfg.data_dir, client=http_client)
+    weather_svc = EhleWeatherService(cfg.data_dir, cfg.ehle_metar_cache_seconds, client=http_client)
     gemini = GeminiCoachService(
         cfg.gemini_api_key,
         cfg.gemini_model,
         cfg.gemini_tts_model,
         cfg.allow_mock_ai,
+        client=http_client,
         fast_model=cfg.gemini_fast_model,
     )
     audio_cache = StaticAudioCache(cfg.data_dir / "audio_cache")
 
     state: dict = {
-        "lessons": {},      # profile_id -> LessonData
-        "quizzes": {},      # quiz_id -> QuizData
-        "ptt_replies": {},  # reply_id -> {title, pages, audio_id}
-        "audio_clips": {},  # audio_id -> bytes (16kHz 16-bit mono PCM)
-        "audio_tasks": {},  # audio_id -> asyncio.Task (in-flight background TTS)
+        "lessons": {},          # profile_id -> LessonData
+        "quizzes": {},          # quiz_id -> QuizData
+        "ptt_replies": {},      # reply_id -> {title, pages, audio_id}
+        "audio_clips": {},      # audio_id -> bytes (16kHz 16-bit mono PCM)
+        "audio_tasks": {},      # audio_id -> asyncio.Task (in-flight background TTS)
+        "github_services": {},  # profile_id -> (key, GithubSyncService)
     }
 
     logger = logging.getLogger("cabri_bridge")
@@ -146,13 +154,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     def _github_for(prof: ProfileConfig) -> GithubSyncService:
-        return GithubSyncService(
+        cache_key = (prof.github_repo, prof.github_path, prof.sync_github)
+        existing = state["github_services"].get(prof.id)
+        if existing is not None and existing[0] == cache_key:
+            return existing[1]
+        svc = GithubSyncService(
             repo=prof.github_repo,
             token=cfg.github_token if prof.sync_github else "",
             cache_dir=profile_store.profile_dir(prof.id),
+            client=http_client,
             github_path=prof.github_path,
             sync_enabled=prof.sync_github,
+            cache_seconds=cfg.github_pull_cache_seconds,
         )
+        state["github_services"][prof.id] = (cache_key, svc)
+        return svc
 
     def _packer_for(prof: ProfileConfig) -> OfflinePacker:
         return OfflinePacker(profile_store.profile_dir(prof.id) / "offline_bundle", renderer)
@@ -190,10 +206,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         rwy = _resolve_mission_rwy(wx, mstate.rwy_override, rwy_hint=rwy_hint)
         return build_mission_brief(active_id, rwy, wx=wx), mstate, rec_id, is_manual
 
-    async def _get_context(prof: ProfileConfig) -> tuple[ProgressLog, str]:
+    async def _get_context(prof: ProfileConfig, *, force_github: bool = False) -> tuple[ProgressLog, str]:
         default_prog, instructions = await upstream.get_instructions_and_default()
         fallback = default_prog if prof.sync_github else ProgressLog(completed_days=[], next_day=1)
-        progress = await _github_for(prof).pull_progress(fallback)
+        progress = await _github_for(prof).pull_progress(fallback, force_refresh=force_github)
         return progress, instructions
 
     prefetch_mgr = PrefetchManager(
@@ -311,6 +327,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/profiles", dependencies=[Depends(require_token)])
     async def create_profile(req: ProfileCreateRequest):
         prof = profile_store.create_or_update_profile(req)
+        state["github_services"].pop(prof.id, None)
         return prof.model_dump()
 
     @app.post("/api/v1/profiles/{profile_id}/select", dependencies=[Depends(require_token)])
@@ -329,6 +346,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         pid = profile_id.strip().lower()
         state["lessons"].pop(pid, None)
+        state["github_services"].pop(pid, None)
         prefetch_mgr.store_for(pid).clear()
         return {"ok": True, "profile_id": pid, "next_day": fresh.next_day}
 
@@ -1098,7 +1116,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         packer = _packer_for(prof)
         man = None if rebuild else packer.get_manifest()
         if man is None:
-            progress, instructions = await _get_context(prof)
+            progress, instructions = await _get_context(prof, force_github=rebuild)
             wx = await weather_svc.get_weather()
             latest_flight = _msfs_for(prof).get_latest()
             mission_eval = (

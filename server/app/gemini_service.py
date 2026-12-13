@@ -305,7 +305,7 @@ class GeminiCoachService:
     @classmethod
     def _extract_text(cls, data: dict) -> str:
         parts = cls._extract_parts(data)
-        return "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
+        return "\n".join(p.get("text", "") for p in parts if p.get("text") and not p.get("thought")).strip()
 
     async def generate_lesson(
         self,
@@ -479,12 +479,16 @@ class GeminiCoachService:
             ]
         if mode == "rt_drill":
             system_text = self._build_rt_system_prompt(weather)
-            gen_cfg = {"maxOutputTokens": 320}
         else:
             system_text = self._build_system_prompt(
                 instructions, progress, latest_flight=latest_flight, mission_eval=mission_eval, weather=weather
             )
-            gen_cfg = {"maxOutputTokens": 480}
+        # Note: On Gemini 3+/4 thinking models, maxOutputTokens counts BOTH internal thought
+        # tokens and visible output tokens combined; never set a tiny maxOutputTokens cap or
+        # the reply will truncate mid-sentence. Use thinkingLevel=LOW for fast voice replies.
+        gen_cfg: dict | None = None
+        if self.fast_model.lower().startswith(("gemini-3", "gemini-4")):
+            gen_cfg = {"thinkingConfig": {"thinkingLevel": "LOW"}}
         data = await self._call_gemini(
             parts,
             system_text,
