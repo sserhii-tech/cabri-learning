@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - master
+      - feat/ws-live-radio
     paths:
       - "server/**"
       - ".github/workflows/publish-docker.yml"
@@ -46,35 +47,59 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Compute and push next semver tag
+      - name: Compute Docker tags (auto-semver on master, branch tag on feature branch)
         id: tag
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          EXISTING=$(git tag --points-at HEAD "v*.*.*" | head -n 1 || true)
-          if [ -n "$EXISTING" ]; then
-            NEXT_TAG="$EXISTING"
-            echo "HEAD already tagged as $NEXT_TAG"
-          else
-            LATEST=$(git tag -l "v*.*.*" --sort=-v:refname | head -n 1 || true)
-            if [ -z "$LATEST" ]; then
-              NEXT_TAG="v0.1.0"
-            else
-              BASE="${LATEST#v}"
-              IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE"
-              NEXT_TAG="v${MAJOR}.${MINOR}.$((PATCH + 1))"
-            fi
-            git tag -a "$NEXT_TAG" -m "Release $NEXT_TAG"
-            git push origin "$NEXT_TAG"
-            echo "Created and pushed tag $NEXT_TAG"
-          fi
-
           OWNER_LC=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           SHORT_SHA=$(git rev-parse --short=7 HEAD)
-          echo "version=$NEXT_TAG" >> "$GITHUB_OUTPUT"
-          echo "image=ghcr.io/${OWNER_LC}/cabri-bridge" >> "$GITHUB_OUTPUT"
-          echo "sha_tag=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          IMAGE="ghcr.io/${OWNER_LC}/cabri-bridge"
+          SHA_TAG="sha-${SHORT_SHA}"
+
+          if [ "${{ github.ref_name }}" = "master" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            EXISTING=$(git tag --points-at HEAD "v*.*.*" | head -n 1 || true)
+            if [ -n "$EXISTING" ]; then
+              NEXT_TAG="$EXISTING"
+              echo "HEAD already tagged as $NEXT_TAG"
+            else
+              LATEST=$(git tag -l "v*.*.*" --sort=-v:refname | head -n 1 || true)
+              if [ -z "$LATEST" ]; then
+                NEXT_TAG="v0.1.0"
+              else
+                BASE="${LATEST#v}"
+                IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE"
+                NEXT_TAG="v${MAJOR}.${MINOR}.$((PATCH + 1))"
+              fi
+              git tag -a "$NEXT_TAG" -m "Release $NEXT_TAG"
+              git push origin "$NEXT_TAG"
+              echo "Created and pushed tag $NEXT_TAG"
+            fi
+
+            VERSION="$NEXT_TAG"
+            {
+              echo "tags<<EOF"
+              echo "${IMAGE}:latest"
+              echo "${IMAGE}:${NEXT_TAG}"
+              echo "${IMAGE}:${SHA_TAG}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            BRANCH_SLUG=$(echo "${{ github.ref_name }}" | sed -E 's|^feat/||; s|[^a-zA-Z0-9._-]+|-|g' | tr '[:upper:]' '[:lower:]')
+            VERSION="${BRANCH_SLUG}-${SHORT_SHA}"
+            echo "Building feature branch Synology image tag: ${IMAGE}:${BRANCH_SLUG}"
+            {
+              echo "tags<<EOF"
+              echo "${IMAGE}:${BRANCH_SLUG}"
+              echo "${IMAGE}:${SHA_TAG}"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=${SHA_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU (for ARM64 Synology NAS support)
         uses: docker/setup-qemu-action@v3
@@ -96,10 +121,7 @@ jobs:
           file: ./server/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            ${{ steps.tag.outputs.image }}:latest
-            ${{ steps.tag.outputs.image }}:${{ steps.tag.outputs.version }}
-            ${{ steps.tag.outputs.image }}:${{ steps.tag.outputs.sha_tag }}
+          tags: ${{ steps.tag.outputs.tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.tag.outputs.version }}

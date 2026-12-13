@@ -6,6 +6,46 @@ from app.models import EhleWeather
 
 
 @dataclass(frozen=True)
+class EhleFrequency:
+    id: str         # "atis" | "del" | "twr" | "info" | "guard"
+    short: str      # "ATIS" | "DEL" | "TWR" | "INFO" | "GRD"
+    mhz: str        # "120.730" | "123.680" | "135.180" | "124.300" | "121.500"
+    station: str    # Full ATC station name
+    rx_only: bool = False
+
+
+EHLE_FREQUENCIES: tuple[EhleFrequency, ...] = (
+    EhleFrequency("atis", "ATIS", "120.730", "Lelystad ATIS", rx_only=True),
+    EhleFrequency("del", "DEL", "123.680", "Lelystad Delivery", rx_only=False),
+    EhleFrequency("twr", "TWR", "135.180", "Lelystad Tower", rx_only=False),
+    EhleFrequency("info", "INFO", "124.300", "Amsterdam Information", rx_only=False),
+    EhleFrequency("guard", "GRD", "121.500", "Emergency Guard", rx_only=False),
+)
+
+EHLE_FREQ_IDS: tuple[str, ...] = tuple(f.id for f in EHLE_FREQUENCIES)
+
+
+def get_ehle_frequency(freq_id: str | None) -> EhleFrequency | None:
+    if not freq_id:
+        return None
+    key = freq_id.strip().lower()
+    for f in EHLE_FREQUENCIES:
+        if f.id == key or f.short.lower() == key or f.mhz == key:
+            return f
+    return None
+
+
+def freq_index_for_id(freq_id: str | None, fallback: int = 2) -> int:
+    if not freq_id:
+        return fallback
+    key = freq_id.strip().lower()
+    for idx, f in enumerate(EHLE_FREQUENCIES):
+        if f.id == key or f.short.lower() == key:
+            return idx
+    return fallback
+
+
+@dataclass(frozen=True)
 class RtDrillStage:
     id: str
     stage_num: int          # 0 = Basics reference, 1..10 = progressive drills
@@ -17,6 +57,8 @@ class RtDrillStage:
     checklist: tuple[str, ...]
     example_call: str
     atc_role: str           # Role Gemini plays when grading PTT
+    default_freq_id: str = "twr"
+    expected_turns: int = 2
 
 
 RT_DRILL_IDS: tuple[str, ...] = (
@@ -48,6 +90,8 @@ def list_rt_drills(wx: EhleWeather) -> list[RtDrillStage]:
     circ_dir = "left-hand" if rwy == "05" else "right-hand"
     circ_short = "LH" if rwy == "05" else "RH"
     qnh = wx.qnh_hpa
+    atis_l = wx.atis_letter
+    atis_p = wx.atis_phonetic
     wind_txt = _wind_phrase(wx)
 
     return [
@@ -56,7 +100,7 @@ def list_rt_drills(wx: EhleWeather) -> list[RtDrillStage]:
             stage_num=0,
             level_badge="BASICS",
             title="0. RT BASICS: WHO • WHERE • WHAT",
-            frequency_label="ATIS 120.730 | DEL 123.680 | TWR 135.180",
+            frequency_label=f"ATIS {atis_l} ({atis_p}) | RWY {rwy} {circ_short} | QNH {qnh}",
             situation=(
                 "Every aviation radio call follows one simple order so ATC can copy you cleanly on the first try. "
                 "Your aircraft is Guimbal Cabri G2 PH-HCC (Papa Hotel Hotel Charlie Charlie) at Lelystad (EHLE)."
@@ -77,30 +121,36 @@ def list_rt_drills(wx: EhleWeather) -> list[RtDrillStage]:
                 "request radio check on one two three decimal six eight zero."
             ),
             atc_role="Lelystad Delivery (123.680 MHz) responding to a beginner student's first radio check",
+            default_freq_id="del",
+            expected_turns=1,
         ),
         RtDrillStage(
             id="radio_check_startup",
             stage_num=1,
             level_badge="BEGINNER",
             title="1. STARTUP & ATIS CHECK",
-            frequency_label=f"DEL 123.680 MHz | RWY {rwy} {circ_short} | QNH {qnh}",
+            frequency_label=f"DEL 123.680 | ATIS {atis_l} ({atis_p}) | RWY {rwy} {circ_short} | QNH {qnh}",
             situation=(
                 f"You are strapped into Cabri G2 PH-HCC on the South Apron. You just listened to EHLE ATIS "
-                f"(Information Bravo, active RWY {rwy}, {wind_txt}, QNH {qnh})."
+                f"(Information {atis_p} [{atis_l}], active RWY {rwy}, {wind_txt}, QNH {qnh})."
             ),
-            task="Call Lelystad Delivery to request startup for local VFR helicopter training.",
+            task=f"Call Lelystad Delivery with Information {atis_p} & QNH {qnh} to request startup for local VFR training.",
             checklist=(
                 "WHO you call: Lelystad Delivery",
                 "WHO you are: PH-HCC, Cabri G2 (helicopter)",
                 "WHERE: South Apron / heli apron",
-                "ATIS + QNH: Information Bravo, QNH " + str(qnh),
+                f"ATIS + QNH: Information {atis_p} ({atis_l}), QNH {qnh}",
                 "WHAT: Request startup for local VFR training",
             ),
             example_call=(
                 f"Lelystad Delivery, Papa Hotel Hotel Charlie Charlie, Cabri G2 at the South Apron, "
-                f"with information Bravo, QNH {qnh}, request startup for local VFR training."
+                f"with Information {atis_p}, QNH {qnh}, request startup for local VFR training."
             ),
-            atc_role=f"Lelystad Delivery (123.680 MHz) approving startup with QNH {qnh} and active RWY {rwy}",
+            atc_role=(
+                f"Lelystad Delivery (123.680 MHz) verifying Information {atis_p} and approving startup "
+                f"with QNH {qnh} and active RWY {rwy}"
+            ),
+            default_freq_id="del",
         ),
         RtDrillStage(
             id="hover_taxi_departure",
@@ -193,29 +243,33 @@ def list_rt_drills(wx: EhleWeather) -> list[RtDrillStage]:
                 f"request flight information service."
             ),
             atc_role=f"Amsterdam Information (124.300 MHz) providing VFR FIS, QNH {qnh}, and a discreet squawk",
+            default_freq_id="info",
         ),
         RtDrillStage(
             id="inbound_join_atis",
             stage_num=6,
             level_badge="INTERM",
             title="6. INBOUND JOIN & ATIS",
-            frequency_label=f"TWR 135.180 MHz | RWY {rwy} {circ_short} | QNH {qnh}",
+            frequency_label=f"TWR 135.180 | ATIS {atis_l} ({atis_p}) | RWY {rwy} {circ_short} | QNH {qnh}",
             situation=(
                 f"Returning to EHLE from the south training area, 5 NM south at 1,000 ft AMSL. "
-                f"You copied live ATIS (Info Charlie, RWY {rwy}, QNH {qnh})."
+                f"You copied live ATIS (Information {atis_p} [{atis_l}], RWY {rwy}, QNH {qnh})."
             ),
-            task="Make your inbound call to Lelystad Tower requesting join for the south helicopter circuit.",
+            task=f"Call Lelystad Tower inbound with Information {atis_p} and request join for the south circuit.",
             checklist=(
                 "WHO: Lelystad Tower + full callsign PH-HCC + type (Cabri G2)",
                 "WHERE: 5 miles south, 1,000 feet",
-                f"ATIS: Information Charlie, QNH {qnh}",
+                f"ATIS + QNH: Information {atis_p} ({atis_l}), QNH {qnh}",
                 "WHAT: Inbound for full stop, request join south helicopter circuit",
             ),
             example_call=(
                 f"Lelystad Tower, Papa Hotel Hotel Charlie Charlie, Cabri G2, five miles south, "
-                f"one thousand feet, information Charlie, QNH {qnh}, inbound for full stop."
+                f"one thousand feet, Information {atis_p}, QNH {qnh}, inbound for full stop."
             ),
-            atc_role=f"Lelystad Tower (135.180 MHz) clearing PH-HCC to join {circ_dir} downwind RWY {rwy} at 500 ft",
+            atc_role=(
+                f"Lelystad Tower (135.180 MHz) verifying Information {atis_p} and clearing PH-HCC "
+                f"to join {circ_dir} downwind RWY {rwy} at 500 ft"
+            ),
         ),
         RtDrillStage(
             id="go_around_final",
@@ -313,6 +367,7 @@ def list_rt_drills(wx: EhleWeather) -> list[RtDrillStage]:
                 "one person on board."
             ),
             atc_role="Lelystad Tower (135.180 MHz) acknowledging MAYDAY concisely ('Roger Mayday') without distracting the pilot during autorotation",
+            expected_turns=1,
         ),
     ]
 

@@ -52,6 +52,12 @@ def test_rt_drills_progression_adapts_to_rwy_05_and_23():
     assert "RWY 23" in drills23[3].situation
     assert "right-hand" in drills23[2].situation.lower()
     assert "1018" in drills23[1].example_call
+    # ATIS letter rotates deterministically from METAR UTC (12:25Z -> index 24 -> Y / Yankee)
+    assert wx23.atis_letter == "Y"
+    assert wx23.atis_phonetic == "Yankee"
+    assert "Information Yankee" in wx23.atis_script
+    assert "Information Yankee" in drills23[1].example_call
+    assert "Information Yankee" in drills23[6].situation
 
     wx05 = parse_ehle_metar("EHLE 131225Z 06012KT 9999 FEW030 08/04 Q1004")
     drills05 = list_rt_drills(wx05)

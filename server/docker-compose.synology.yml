@@ -16,6 +16,8 @@ services:
       - GEMINI_API_KEY=
       - GEMINI_MODEL=gemini-4-hydrogen
       - GEMINI_FAST_MODEL=gemini-3.8-flash
+      - GEMINI_LIVE_MODEL=gemini-3.8-live
+      - GEMINI_LIVE_VOICE=Puck
       - GEMINI_TTS_MODEL=gemini-2.5-flash-preview-tts
       - PREFETCH_ENABLED=true
       - PREFETCH_LESSON_COUNT=3

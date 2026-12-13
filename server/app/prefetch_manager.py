@@ -172,7 +172,7 @@ class PrefetchManager:
                 synthesized += 1
 
             for stage in list_rt_drills(weather):
-                audio_id = f"rt_ex_{stage.id}_{weather.active_rwy}_{weather.qnh_hpa}"
+                audio_id = f"rt_ex_{stage.id}_{weather.active_rwy}_{weather.qnh_hpa}_{weather.atis_letter}"
                 if not self.audio_cache.has(audio_id):
                     pcm = await self.gemini.synthesize_pcm16(stage.example_call)
                     self.audio_cache.put(audio_id, pcm)

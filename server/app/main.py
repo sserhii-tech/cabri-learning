@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 from typing import Literal
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response
 from app.checklists import CABRI_CHECKLISTS, ChecklistStore, get_checklist
@@ -16,6 +16,7 @@ from app.config import Settings, get_settings
 from app.ehle_weather import EhleWeatherService
 from app.gemini_service import GeminiCoachService
 from app.github_sync import GithubSyncService
+from app.live_voice import run_live_voice_session
 from app.mission_grader import evaluate_mission
 from app.mission_store import MissionStore
 from app.missions import MISSION_IDS, build_mission_brief, list_mission_briefs, recommend_mission_id
@@ -47,7 +48,7 @@ from app.prefetch_manager import PrefetchManager
 from app.prefetch_store import StaticAudioCache, compute_context_signature
 from app.profiles import ProfileStore
 from app.renderer import EinkRenderer
-from app.rt_drills import get_rt_drill, list_rt_drills
+from app.rt_drills import EHLE_FREQUENCIES, get_ehle_frequency, get_rt_drill, list_rt_drills
 from app.upstream_sync import UpstreamSyncService
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -277,6 +278,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "prefetch": {
                 "enabled": cfg.prefetch_enabled,
                 "fast_model": gemini.fast_model,
+                "live_model": cfg.gemini_live_model,
                 **prefetch_mgr.store_for(prof.id).status_summary(),
             },
         }
@@ -694,6 +696,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         flight_index: int | None = Query(default=None, ge=0),
         session_id: str | None = Query(default=None),
         drill_id: str | None = Query(default=None),
+        freq: str | None = Query(default=None),
         prof: ProfileConfig = Depends(resolve_profile),
     ):
         wav_bytes = await request.body()
@@ -724,6 +727,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             _missions_for(prof).get_evaluation(selected_flight.session_id) if selected_flight else None
         )
         rt_drill = get_rt_drill(drill_id, wx) if (mode == "rt_drill" and drill_id) else None
+        tuned_freq = get_ehle_frequency(freq) if freq else (
+            get_ehle_frequency(rt_drill.default_freq_id) if rt_drill is not None else None
+        )
         reply_text, pages = await gemini.answer_voice_ptt(
             wav_bytes,
             mode,
@@ -733,14 +739,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             mission_eval=mission_eval,
             weather=wx,
             rt_drill=rt_drill,
+            tuned_freq=tuned_freq,
         )
         reply_id = uuid.uuid4().hex[:10]
         audio_id = uuid.uuid4().hex[:10]
         _start_tts_background(audio_id, reply_text)
         reply_title = (
-            "EHLE RT DRILL"
-            if mode == "rt_drill"
-            else ("MSFS DEBRIEF" if mode == "debrief" else "COACH REPLY")
+            f"EHLE RT • {tuned_freq.short} {tuned_freq.mhz}"
+            if (mode == "rt_drill" and tuned_freq is not None)
+            else (
+                "EHLE RT DRILL"
+                if mode == "rt_drill"
+                else ("MSFS DEBRIEF" if mode == "debrief" else "COACH REPLY")
+            )
         )
         state["ptt_replies"][reply_id] = {
             "title": reply_title,
@@ -754,6 +765,71 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "audio_id": audio_id,
         }
 
+    @app.websocket("/api/v1/voice/live")
+    async def voice_live_ws(
+        ws: WebSocket,
+        mode: str = Query(default="rt_drill"),
+        drill_id: str | None = Query(default=None),
+        freq: str | None = Query(default=None),
+        profile: str | None = Query(default=None),
+        token: str | None = Query(default=None),
+    ):
+        auth_header = ws.headers.get("authorization") or ""
+        header_ok = bool(auth_header) and hmac.compare_digest(auth_header, expected_auth)
+        query_ok = bool(token) and hmac.compare_digest(token, cfg.device_token)
+        if not (header_ok or query_ok):
+            await ws.close(code=1008, reason="Invalid or missing bearer token")
+            return
+
+        requested_prof = profile or ws.headers.get("x-profile-id")
+        try:
+            prof = profile_store.get_profile(requested_prof)
+        except KeyError:
+            await ws.close(code=1008, reason="Unknown profile")
+            return
+
+        await ws.accept()
+        progress, _ = await _get_context(prof)
+        wx = await weather_svc.get_weather()
+        rt_drill = get_rt_drill(drill_id, wx) if (mode == "rt_drill" and drill_id) else None
+        tuned_freq = get_ehle_frequency(freq) if freq else (
+            get_ehle_frequency(rt_drill.default_freq_id) if rt_drill is not None else None
+        )
+
+        def _store_live_reply(
+            reply_id: str,
+            title: str,
+            pages: list[str],
+            pcm16: bytes,
+            drill_complete: bool = False,
+        ) -> None:
+            audio_id = f"live_{reply_id}"
+            if pcm16:
+                state["audio_clips"][audio_id] = pcm16
+            state["ptt_replies"][reply_id] = {
+                "title": title,
+                "pages": pages,
+                "audio_id": audio_id if pcm16 else "",
+                "mode": mode,
+                "drill_complete": drill_complete,
+            }
+
+        ws_connect_override = getattr(app.state, "live_ws_connect", None)
+        await run_live_voice_session(
+            ws,
+            api_key=cfg.gemini_api_key,
+            model=cfg.gemini_live_model,
+            voice=cfg.gemini_live_voice,
+            allow_mock=cfg.allow_mock_ai,
+            mode=mode,
+            weather=wx,
+            progress=progress,
+            rt_drill=rt_drill,
+            tuned_freq=tuned_freq,
+            store_reply=_store_live_reply,
+            ws_connect=ws_connect_override,
+        )
+
     @app.get("/api/v1/rt_drills", dependencies=[Depends(require_token)])
     async def get_rt_drills():
         wx = await weather_svc.get_weather()
@@ -761,6 +837,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "active_rwy": wx.active_rwy,
             "qnh_hpa": wx.qnh_hpa,
+            "frequencies": [
+                {"id": f.id, "short": f.short, "mhz": f.mhz, "station": f.station, "rx_only": f.rx_only}
+                for f in EHLE_FREQUENCIES
+            ],
             "drills": [
                 {
                     "id": d.id,
@@ -768,6 +848,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "level_badge": d.level_badge,
                     "title": d.title,
                     "frequency_label": d.frequency_label,
+                    "default_freq_id": d.default_freq_id,
                     "situation": d.situation,
                     "task": d.task,
                     "checklist": list(d.checklist),
@@ -783,7 +864,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         drills = list_rt_drills(wx)
         idx = max(0, min(stage_idx, len(drills) - 1))
         stage = drills[idx]
-        audio_id = f"rt_ex_{stage.id}_{wx.active_rwy}_{wx.qnh_hpa}"
+        audio_id = f"rt_ex_{stage.id}_{wx.active_rwy}_{wx.qnh_hpa}_{wx.atis_letter}"
         if audio_id not in state["audio_clips"] and not audio_cache.has(audio_id) and audio_id not in state["audio_tasks"]:
             _start_tts_background(audio_id, stage.example_call, persist=True)
         return {"audio_id": audio_id, "drill_id": stage.id, "example_call": stage.example_call}
@@ -968,7 +1049,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             pages = rep["pages"]
             idx = max(0, min(page, len(pages) - 1))
             return (
-                renderer.render_ptt_reply(rep["title"], pages[idx], idx, len(pages), orientation),
+                renderer.render_ptt_reply(
+                    rep["title"],
+                    pages[idx],
+                    idx,
+                    len(pages),
+                    orientation,
+                    is_rt=(rep.get("mode") == "rt_drill" or "RT" in rep.get("title", "")),
+                    drill_complete=bool(rep.get("drill_complete", False)),
+                ),
                 orientation,
                 "1bit",
                 len(pages),

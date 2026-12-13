@@ -88,6 +88,8 @@ class EhleWeather(BaseModel):
     density_altitude_ft: int
     visibility_str: str
     clouds_str: str
+    atis_letter: str = "A"
+    atis_phonetic: str = "Alpha"
     atis_script: str
     cached: bool = False
 

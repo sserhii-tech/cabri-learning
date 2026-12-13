@@ -10,6 +10,24 @@ RWY_05_HDG = 52
 RWY_23_HDG = 232
 FALLBACK_METAR = "EHLE 011200Z 23008KT 9999 FEW030 15/08 Q1013"
 
+ICAO_PHONETIC: tuple[str, ...] = (
+    "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel",
+    "India", "Juliett", "Kilo", "Lima", "Mike", "November", "Oscar", "Papa",
+    "Quebec", "Romeo", "Sierra", "Tango", "Uniform", "Victor", "Whiskey",
+    "X-ray", "Yankee", "Zulu",
+)
+
+
+def derive_atis_info(observed_utc: str) -> tuple[str, str]:
+    """Derive a realistic 30-minute rotating EHLE ATIS designator (A-Z / Alpha-Zulu) from METAR DDHHMMZ."""
+    m = re.fullmatch(r"(\d{2})(\d{2})(\d{2})Z", (observed_utc or "").strip())
+    if not m:
+        return "A", "Alpha"
+    hour = int(m.group(2)) % 24
+    minute = int(m.group(3)) % 60
+    idx = (hour * 2 + (1 if minute >= 30 else 0)) % 26
+    return chr(ord("A") + idx), ICAO_PHONETIC[idx]
+
 
 def _parse_signed_temp(token: str) -> int:
     """Parse a METAR temperature token where leading 'M' denotes negative Celsius."""
@@ -85,12 +103,13 @@ def parse_ehle_metar(metar_raw: str, cached: bool = False) -> EhleWeather:
         else f"wind {'variable' if wind_dir is None else f'{wind_dir:03d} degrees'}, {wind_speed} knots"
         + (f", gusting {wind_gust} knots" if wind_gust else "")
     )
+    atis_letter, atis_phonetic = derive_atis_info(observed)
     atis_script = (
-        f"Lelystad Information, time {observed[2:6]} Zulu. "
+        f"Lelystad Information {atis_phonetic}, time {observed[2:6]} Zulu. "
         f"Runway {rwy_spoken} in use, {circ_spoken} helicopter circuit south side. "
         f"{wind_spoken.capitalize()}. Visibility {vis_str}, clouds {clouds_str}. "
         f"Temperature {temp_c}, dewpoint {dew_c}. QNH {qnh} hectopascals. "
-        f"Advise on initial contact you have Lelystad weather."
+        f"Advise on initial contact you have Information {atis_phonetic}."
     )
 
     return EhleWeather(
@@ -112,6 +131,8 @@ def parse_ehle_metar(metar_raw: str, cached: bool = False) -> EhleWeather:
         density_altitude_ft=da_ft,
         visibility_str=vis_str,
         clouds_str=clouds_str,
+        atis_letter=atis_letter,
+        atis_phonetic=atis_phonetic,
         atis_script=atis_script,
         cached=cached,
     )

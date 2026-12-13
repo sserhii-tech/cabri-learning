@@ -43,6 +43,11 @@ class AudioEngine {
   // Record from ICS-43434 into PSRAM WAV buffer while shouldContinue() returns true (up to 30 s).
   // Returns total WAV byte length (44 + pcmBytes), or 0 on failure.
   size_t recordWavToPsram(std::function<bool()> shouldContinue, float& outDurationSec);
+  // Same capture into wavBuf_, plus streams 64 ms (1,024-sample) 16 kHz mono PCM chunks via onChunk
+  // while recording so Live Radio WebSocket can transmit in real time with automatic WAV fallback.
+  size_t recordPcmStream(std::function<bool()> shouldContinue,
+                         std::function<void(const int16_t*, size_t)> onChunk,
+                         float& outDurationSec);
   const uint8_t* wavBuffer() const { return wavBuf_; }
 
  private:
