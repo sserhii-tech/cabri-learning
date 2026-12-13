@@ -647,9 +647,26 @@ async function handleSoftkey(idx) {
     if (idx === 3) { state.orientation = "portrait"; state.cursor = 0; await fetchScreen("kneepad"); }
   } else if (state.screen === "comms") {
     if (idx === 0) { state.orientation = "landscape"; await fetchScreen("ehle_atis"); }
-    if (idx === 1) { state.rtMode = true; await triggerDemoCoachPtt("rt_drill"); }
+    if (idx === 1) { state.rtMode = true; state.orientation = "portrait"; state.page = 0; state.cursor = 0; await fetchScreen("rt_drill"); }
     if (idx === 2) { state.orientation = "landscape"; await fetchScreen("ehle_circuit"); }
     if (idx === 3) { state.orientation = "portrait"; state.cursor = 0; await fetchScreen("home"); }
+  } else if (state.screen === "rt_drill") {
+    if (idx === 0 && state.page > 0) { state.page--; await fetchScreen("rt_drill"); }
+    if (idx === 1 && state.page + 1 < state.totalPages) { state.page++; await fetchScreen("rt_drill"); }
+    if (idx === 2) {
+      if (state.offline) { log("Wi-Fi required for spoken RT example."); return; }
+      stopPcmAudio();
+      drawEinkLoadingBanner("Loading Example Call...");
+      const mySeq = audioPlaybackSeq;
+      const resp = await fetch(apiUrl(`/api/v1/rt_drills/${state.page}/example_audio`), { method: "POST", headers: authHeaders() });
+      if (mySeq !== audioPlaybackSeq) return;
+      if (!resp.ok) { log(`RT example audio error (${resp.status})`); await fetchScreen("rt_drill"); return; }
+      const data = await resp.json();
+      log(`Example: "${data.example_call}"`);
+      await fetchScreen("rt_drill");
+      await playPcmAudio(data.audio_id);
+    }
+    if (idx === 3) { state.orientation = "landscape"; await fetchScreen("ehle_atis"); }
   } else if (state.screen === "sim_practice") {
     if (idx === 0) { log("Live Coach connects directly from the ESP32 tablet to msfs-companion --lan (:8765)."); }
     if (idx === 1) await openMissionBrief();
@@ -871,7 +888,7 @@ homeBtn.addEventListener("click", () => {
     fetchScreen("quiz_e");
     return;
   }
-  if (state.screen === "ehle_atis") { state.orientation = "portrait"; state.cursor = 0; fetchScreen("comms"); return; }
+  if (state.screen === "ehle_atis" || state.screen === "rt_drill") { state.orientation = "portrait"; state.cursor = 0; fetchScreen("comms"); return; }
   if (state.screen === "mission" || state.screen === "msfs_debrief") { state.orientation = "portrait"; state.cursor = 0; fetchScreen("sim_practice"); return; }
   if (["checklist", "ehle_circuit", "cabri_limits", "cabri_flows", "weak_spots"].includes(state.screen)) {
     state.orientation = "portrait"; state.cursor = 0; fetchScreen("kneepad"); return;
@@ -923,7 +940,7 @@ function encoderMenuSize(screenId) {
   if (screenId === "kneepad") return 5;
   if (screenId === "comms" || screenId === "sim_practice") return 4;
   if (screenId === "checklist") return Math.max(1, state.totalPages);
-  if (screenId === "lesson" || screenId === "ptt" || screenId === "msfs_debrief" || screenId === "mission") return 0;
+  if (screenId === "lesson" || screenId === "ptt" || screenId === "msfs_debrief" || screenId === "mission" || screenId === "rt_drill") return 0;
   if (screenId === "idle") return 0;
   return 4;
 }
@@ -1004,6 +1021,8 @@ document.getElementById("encPush").addEventListener("click", () => {
     } else if (state.screen === "mission") {
       await handleSoftkey(2);
     } else if (state.screen === "msfs_debrief") {
+      await handleSoftkey(2);
+    } else if (state.screen === "rt_drill") {
       await handleSoftkey(2);
     } else if (state.screen === "ptt") {
       await handleSoftkey(0);
@@ -1194,8 +1213,14 @@ async function stopPtt() {
         wavBytes = new Uint8Array(out);
       } catch { log("Using fallback demo WAV payload."); }
     }
-    const mode = state.rtMode ? "rt_drill" : "coach";
+    const RT_DRILL_IDS = [
+      "rt_basics", "radio_check_startup", "hover_taxi_departure", "downwind_report",
+      "final_landing_readback", "leaving_circuit_info", "inbound_join_atis",
+      "go_around_final", "say_again_traffic", "pan_pan_urgency", "mayday_engine_failure",
+    ];
+    const mode = (state.rtMode || state.screen === "rt_drill" || state.screen === "comms") ? "rt_drill" : "coach";
     const qs = new URLSearchParams({ mode });
+    if (state.screen === "rt_drill") qs.set("drill_id", RT_DRILL_IDS[state.page] || "rt_basics");
     if (state.screen === "msfs_debrief") qs.set("flight_index", String(state.page));
     const resp = await fetch(apiUrl(`/api/v1/voice/ptt?${qs.toString()}`), {
       method: "POST",

@@ -149,13 +149,16 @@ bool BridgeClient::postJson(const TabletConfig& cfg, const String& path, const S
 }
 
 PttUploadResult BridgeClient::uploadPttWav(const TabletConfig& cfg, const uint8_t* wavData, size_t wavLen,
-                                           const String& mode, int flightIndex) {
+                                           const String& mode, int flightIndex, const String& drillId) {
   PttUploadResult out;
   if (cfg.bridgeUrl.isEmpty() || wavData == nullptr || wavLen < 44) return out;
 
   String url = cfg.bridgeUrl + "/api/v1/voice/ptt?mode=" + mode;
   if (flightIndex >= 0) {
     url += "&flight_index=" + String(flightIndex);
+  }
+  if (!drillId.isEmpty()) {
+    url += "&drill_id=" + drillId;
   }
 
   WiFiClient plain;

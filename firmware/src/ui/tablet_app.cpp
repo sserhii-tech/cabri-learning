@@ -24,6 +24,13 @@ const char* kMissionIds[9] = {
     "crosswind_landings",  "crosswind_hover_turns","ppl_checkride_sortie",
 };
 
+const char* kRtDrillIds[11] = {
+    "rt_basics",            "radio_check_startup", "hover_taxi_departure",
+    "downwind_report",      "final_landing_readback", "leaving_circuit_info",
+    "inbound_join_atis",    "go_around_final",     "say_again_traffic",
+    "pan_pan_urgency",      "mayday_engine_failure",
+};
+
 String truncateText(const String& s, size_t maxLen) {
   if (s.length() <= maxLen) return s;
   if (maxLen <= 3) return s.substring(0, maxLen);
@@ -338,7 +345,7 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
       navigateTo(AppScreen::QUIZ_E);
       return;
     }
-    if (screen_ == AppScreen::EHLE_ATIS) {
+    if (screen_ == AppScreen::EHLE_ATIS || screen_ == AppScreen::RT_DRILL) {
       navigateTo(AppScreen::COMMS);
       return;
     }
@@ -512,21 +519,42 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
       } else if (ev.type == InputEventType::ENC_PRESS) {
         audio_.playChime(ChimeKind::SELECT);
         if (commsCursor_ == 0) navigateTo(AppScreen::EHLE_ATIS);
-        else if (commsCursor_ == 1) {
-          display_.drawToast("Hold PTT button to speak RT call!");
-        } else navigateTo(AppScreen::EHLE_CIRCUIT);
+        else if (commsCursor_ == 1) navigateTo(AppScreen::RT_DRILL);
+        else navigateTo(AppScreen::EHLE_CIRCUIT);
       } else if (ev.type == InputEventType::SOFTKEY_1) {
         audio_.playChime(ChimeKind::SELECT);
         navigateTo(AppScreen::EHLE_ATIS);
       } else if (ev.type == InputEventType::SOFTKEY_2) {
         audio_.playChime(ChimeKind::SELECT);
-        display_.drawToast("Hold PTT button for EHLE RT Drill");
+        navigateTo(AppScreen::RT_DRILL);
       } else if (ev.type == InputEventType::SOFTKEY_3) {
         audio_.playChime(ChimeKind::SELECT);
         navigateTo(AppScreen::EHLE_CIRCUIT);
       } else if (ev.type == InputEventType::SOFTKEY_4) {
         audio_.playChime(ChimeKind::SELECT);
         navigateTo(AppScreen::HOME);
+      }
+      break;
+    }
+
+    case AppScreen::RT_DRILL: {
+      if (ev.type == InputEventType::SOFTKEY_1 || ev.type == InputEventType::ENC_CCW) {
+        if (rtDrillIdx_ > 0) {
+          --rtDrillIdx_;
+          audio_.playChime(ChimeKind::TICK);
+          renderCurrentScreen(false);
+        }
+      } else if (ev.type == InputEventType::SOFTKEY_2 || ev.type == InputEventType::ENC_CW) {
+        if (rtDrillIdx_ + 1 < NUM_RT_DRILLS) {
+          ++rtDrillIdx_;
+          audio_.playChime(ChimeKind::TICK);
+          renderCurrentScreen(false);
+        }
+      } else if (ev.type == InputEventType::SOFTKEY_3 || ev.type == InputEventType::ENC_PRESS) {
+        playRtExampleAudio();
+      } else if (ev.type == InputEventType::SOFTKEY_4) {
+        audio_.playChime(ChimeKind::SELECT);
+        navigateTo(AppScreen::EHLE_ATIS);
       }
       break;
     }
@@ -913,7 +941,12 @@ void TabletApp::handlePttPress() {
     return;
   }
 
-  String mode = (screen_ == AppScreen::COMMS || screen_ == AppScreen::EHLE_ATIS) ? "rt_drill" : "coach";
+  String mode = (screen_ == AppScreen::COMMS || screen_ == AppScreen::RT_DRILL || screen_ == AppScreen::EHLE_ATIS)
+                    ? "rt_drill"
+                    : "coach";
+  String drillId = (screen_ == AppScreen::RT_DRILL)
+                       ? String(kRtDrillIds[constrain(rtDrillIdx_, 0, NUM_RT_DRILLS - 1)])
+                       : "";
   input_.setPttLed(PttLedState::RECORDING_RED);
   audio_.playChime(ChimeKind::PTT_ON);
   display_.drawToast(mode == "rt_drill" ? "LISTENING (EHLE RT DRILL)... Release PTT"
@@ -940,9 +973,9 @@ void TabletApp::handlePttPress() {
   display_.drawToast("Sending to Cabri Coach (" + String(durationSec, 1) + "s)...");
 
   uint32_t t0 = millis();
-  PttUploadResult res = bridge_.uploadPttWav(cfg_, audio_.wavBuffer(), wavLen, mode);
-  DebugLog::logf("[PTT] mode=%s wav=%u B (%.1fs) -> HTTP %d in %lu ms (audio=%s)",
-                 mode.c_str(), static_cast<unsigned>(wavLen), durationSec, res.httpCode,
+  PttUploadResult res = bridge_.uploadPttWav(cfg_, audio_.wavBuffer(), wavLen, mode, -1, drillId);
+  DebugLog::logf("[PTT] mode=%s drill=%s wav=%u B (%.1fs) -> HTTP %d in %lu ms (audio=%s)",
+                 mode.c_str(), drillId.c_str(), static_cast<unsigned>(wavLen), durationSec, res.httpCode,
                  static_cast<unsigned long>(millis() - t0), res.audioId.c_str());
   input_.setPttLed(PttLedState::READY_DIM_GREEN);
 
@@ -1128,8 +1161,18 @@ void TabletApp::renderCurrentScreen(bool forceFull) {
       if (!fetchAndDrawBridgeScreen("comms", commonQuery(commsCursor_), "", false, forceFull)) {
         display_.drawStatusCard("COMMUNICATIONS TRAINER",
                                 "S1: EHLE ATIS (offline cache if synced)",
-                                "S3: EHLE Circuit  |  PTT requires Wi-Fi",
-                                "HOME: Menu");
+                                "S2: RT Trainer  |  S3: EHLE Circuit",
+                                "HOME: Back");
+      }
+      break;
+    }
+    case AppScreen::RT_DRILL: {
+      String q = commonQuery() + "&page=" + String(rtDrillIdx_);
+      if (!fetchAndDrawBridgeScreen("rt_drill", q, "", false, forceFull)) {
+        display_.drawStatusCard("EHLE RT TRAINER",
+                                "Requires Wi-Fi to load RT drills & ATC coach.",
+                                "WHO -> CALLSIGN -> WHERE -> WHAT",
+                                "HOME: Back");
       }
       break;
     }
@@ -1404,6 +1447,30 @@ void TabletApp::finishQuizAndSubmit() {
   navigateTo(AppScreen::HOME);
 }
 
+void TabletApp::playRtExampleAudio() {
+  if (!online_) {
+    display_.drawToast("Example audio requires Wi-Fi");
+    return;
+  }
+  audio_.playChime(ChimeKind::SELECT);
+  display_.drawToast("Playing example radio call...");
+  JsonDocument doc;
+  String path = "/api/v1/rt_drills/" + String(rtDrillIdx_) + "/example_audio";
+  if (bridge_.postJson(cfg_, path, "{}", doc)) {
+    String audioId = doc["audio_id"] | "";
+    if (!audioId.isEmpty()) {
+      bridge_.streamAudioToSpeaker(cfg_, audioId, audio_, [this]() {
+        input_.poll();
+        InputEvent cancelEv;
+        return input_.popEvent(cancelEv);
+      });
+      return;
+    }
+  }
+  audio_.playChime(ChimeKind::INCORRECT);
+  display_.drawToast("Example audio unavailable");
+}
+
 void TabletApp::playAtisAudio() {
   if (!online_) {
     display_.drawToast("Voice ATIS requires Wi-Fi");
@@ -1506,6 +1573,7 @@ const char* TabletApp::screenName(AppScreen s) {
     case AppScreen::QUIZ_Q: return "QUIZ_Q";
     case AppScreen::QUIZ_E: return "QUIZ_E";
     case AppScreen::COMMS: return "COMMS";
+    case AppScreen::RT_DRILL: return "RT_DRILL";
     case AppScreen::EHLE_ATIS: return "EHLE_ATIS";
     case AppScreen::SIM_PRACTICE: return "SIM_PRACTICE";
     case AppScreen::LIVE_COACH_PICKER: return "LIVE_COACH_PICKER";

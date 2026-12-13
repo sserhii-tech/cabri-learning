@@ -18,6 +18,7 @@ enum class AppScreen {
   QUIZ_Q,
   QUIZ_E,
   COMMS,
+  RT_DRILL,
   EHLE_ATIS,
   SIM_PRACTICE,
   LIVE_COACH_PICKER,
@@ -80,6 +81,7 @@ class TabletApp {
   void playQuizExplanationAudio();
   void finishQuizAndSubmit();
   void playAtisAudio();
+  void playRtExampleAudio();
   void cycleProfile();
   void adjustVolume(int newVolPct);
   void syncOfflinePack();
@@ -109,6 +111,7 @@ class TabletApp {
   static constexpr uint32_t LIVE_COACH_POLL_MS = 850;
   static constexpr int NUM_CHECKLISTS = 8;
   static constexpr int NUM_MISSIONS = 9;
+  static constexpr int NUM_RT_DRILLS = 11;
 
   TabletConfig cfg_;
   ConfigStore store_;
@@ -135,6 +138,7 @@ class TabletApp {
   int page_ = 0;
   int totalPages_ = 1;
   int currentLessonDay_ = 1;
+  int rtDrillIdx_ = 0;
   bool lessonIsOffline_ = false;
 
   // Quiz state

@@ -43,6 +43,7 @@ from app.msfs_store import MsfsFlightStore
 from app.offline_packer import OfflinePacker
 from app.profiles import ProfileStore
 from app.renderer import EinkRenderer
+from app.rt_drills import get_rt_drill, list_rt_drills
 from app.upstream_sync import UpstreamSyncService
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -563,6 +564,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         mode: str = Query(default="coach"),
         flight_index: int | None = Query(default=None, ge=0),
         session_id: str | None = Query(default=None),
+        drill_id: str | None = Query(default=None),
         prof: ProfileConfig = Depends(resolve_profile),
     ):
         wav_bytes = await request.body()
@@ -592,6 +594,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         mission_eval = (
             _missions_for(prof).get_evaluation(selected_flight.session_id) if selected_flight else None
         )
+        rt_drill = get_rt_drill(drill_id, wx) if (mode == "rt_drill" and drill_id) else None
         reply_text, pages = await gemini.answer_voice_ptt(
             wav_bytes,
             mode,
@@ -600,6 +603,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             latest_flight=selected_flight,
             mission_eval=mission_eval,
             weather=wx,
+            rt_drill=rt_drill,
         )
         reply_id = uuid.uuid4().hex[:10]
         audio_id = uuid.uuid4().hex[:10]
@@ -620,6 +624,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "transcript_summary": reply_text[:180],
             "audio_id": audio_id,
         }
+
+    @app.get("/api/v1/rt_drills", dependencies=[Depends(require_token)])
+    async def get_rt_drills():
+        wx = await weather_svc.get_weather()
+        drills = list_rt_drills(wx)
+        return {
+            "active_rwy": wx.active_rwy,
+            "qnh_hpa": wx.qnh_hpa,
+            "drills": [
+                {
+                    "id": d.id,
+                    "stage_num": d.stage_num,
+                    "level_badge": d.level_badge,
+                    "title": d.title,
+                    "frequency_label": d.frequency_label,
+                    "situation": d.situation,
+                    "task": d.task,
+                    "checklist": list(d.checklist),
+                    "example_call": d.example_call,
+                }
+                for d in drills
+            ],
+        }
+
+    @app.post("/api/v1/rt_drills/{stage_idx}/example_audio", dependencies=[Depends(require_token)])
+    async def rt_drill_example_audio(stage_idx: int):
+        wx = await weather_svc.get_weather()
+        drills = list_rt_drills(wx)
+        idx = max(0, min(stage_idx, len(drills) - 1))
+        stage = drills[idx]
+        audio_id = f"rt_ex_{stage.id}_{wx.active_rwy}_{wx.qnh_hpa}"
+        if audio_id not in state["audio_clips"] and audio_id not in state["audio_tasks"]:
+            _start_tts_background(audio_id, stage.example_call)
+        return {"audio_id": audio_id, "drill_id": stage.id, "example_call": stage.example_call}
 
     @app.get("/api/v1/ehle/atis", dependencies=[Depends(require_token)])
     async def ehle_atis(include_audio: bool = False, force_refresh: bool = False):
@@ -793,6 +831,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "1bit",
                 len(pages),
                 rep["audio_id"],
+            )
+        if screen_id == "rt_drill":
+            drills = list_rt_drills(wx)
+            idx = max(0, min(page, len(drills) - 1))
+            return (
+                renderer.render_rt_drill(drills[idx], idx, len(drills), orientation=orientation, cursor=cursor),
+                orientation,
+                "1bit",
+                len(drills),
+                "",
             )
         if screen_id == "ehle_atis":
             return renderer.render_ehle_atis(wx, orientation, cursor=cursor), orientation, "1bit", 1, ""

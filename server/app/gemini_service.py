@@ -4,6 +4,7 @@ import re
 import struct
 import httpx
 from app.models import EhleWeather, LessonData, MissionEvaluation, MsfsFlightDebrief, ProgressLog, QuizData, QuizQuestion
+from app.rt_drills import RtDrillStage
 
 
 def extract_quiz_json(text: str) -> QuizData:
@@ -363,6 +364,7 @@ class GeminiCoachService:
         latest_flight: MsfsFlightDebrief | None = None,
         mission_eval: MissionEvaluation | None = None,
         weather: EhleWeather | None = None,
+        rt_drill: RtDrillStage | None = None,
     ) -> tuple[str, list[str]]:
         if not self.api_key and self.allow_mock:
             if mode == "rt_drill":
@@ -373,12 +375,20 @@ class GeminiCoachService:
                 )
                 circ = "left-hand" if rwy == "05" else "right-hand"
                 qnh = weather.qnh_hpa if weather else 1018
-                reply = (
-                    "## EHLE Tower Readback (135.180)\n"
-                    f"'PH-G2, Lelystad Tower, roger, join {circ} downwind Runway {rwy}, report final, QNH {qnh}.'\n\n"
-                    "## Phraseology Tip\n"
-                    "- Good callsign & position. Always include QNH readback and south-side circuit direction."
-                )
+                if rt_drill is not None:
+                    reply = (
+                        f"## {rt_drill.title}\n"
+                        f"ATC ({rt_drill.frequency_label}): 'PH-HCC, roger, QNH {qnh}, Runway {rwy} ({circ}).'\n\n"
+                        "## Phraseology Tip\n"
+                        f"- Good structure (Who, Where, What). Target example: {rt_drill.example_call}"
+                    )
+                else:
+                    reply = (
+                        "## EHLE Tower Readback (135.180)\n"
+                        f"'PH-HCC, Lelystad Tower, roger, join {circ} downwind Runway {rwy}, report final, QNH {qnh}.'\n\n"
+                        "## Phraseology Tip\n"
+                        "- Good callsign & position. Always include QNH readback and south-side circuit direction."
+                    )
             elif mode == "debrief":
                 if latest_flight is not None:
                     reply = _mock_flight_coach_reply(latest_flight, mission_eval=mission_eval)
@@ -418,12 +428,26 @@ class GeminiCoachService:
                 )
             parts: list[dict] = [{"text": debrief_prompt}]
         else:
-            mode_hint = (
-                "The student is practicing an EASA/Dutch Lelystad (EHLE) radio call. "
-                "Respond first with a realistic ATC readback, then 2 concise bullet coaching tips."
-                if mode == "rt_drill"
-                else "Listen to the student pilot's question or MSFS debrief and reply concisely for an e-ink screen."
-            )
+            if mode == "rt_drill" and rt_drill is not None:
+                checklist_txt = "; ".join(rt_drill.checklist)
+                mode_hint = (
+                    f"The student pilot (flying Cabri G2 PH-HCC) is practicing RT Drill Stage {rt_drill.stage_num}: "
+                    f"'{rt_drill.title}' ({rt_drill.level_badge}) on {rt_drill.frequency_label}. "
+                    f"Situation: {rt_drill.situation} Task: {rt_drill.task} "
+                    f"Expected elements: {checklist_txt}. "
+                    f"First, respond in-character as {rt_drill.atc_role} with a realistic, concise EASA/Dutch ATC "
+                    f"response directly to what the student said. "
+                    f"Second, add a short '## Coaching Tips' section with 2-3 encouraging bullets: what they nailed, "
+                    f"any missing WHO/WHERE/WHAT or readback item, and a crisp 1-line model phraseology if helpful. "
+                    f"Keep the whole response concise for an 800x480 e-ink screen."
+                )
+            elif mode == "rt_drill":
+                mode_hint = (
+                    "The student is practicing an EASA/Dutch Lelystad (EHLE) radio call in Cabri G2 PH-HCC. "
+                    "Respond first with a realistic ATC readback, then 2 concise bullet coaching tips."
+                )
+            else:
+                mode_hint = "Listen to the student pilot's question or MSFS debrief and reply concisely for an e-ink screen."
             parts = [
                 {"text": mode_hint},
                 {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(wav_bytes).decode("ascii")}},

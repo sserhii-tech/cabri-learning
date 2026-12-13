@@ -1,0 +1,158 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.ehle_weather import parse_ehle_metar
+from app.gemini_service import GeminiCoachService
+from app.main import create_app
+from app.models import ProgressLog
+from app.rt_drills import RT_DRILL_IDS, get_rt_drill, list_rt_drills
+
+
+@pytest.fixture(autouse=True)
+def _block_outbound_async_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent tests from making real outbound HTTP requests via httpx.AsyncClient."""
+    original_send = httpx.AsyncClient.send
+
+    async def _guarded_send(self, request: httpx.Request, *args, **kwargs):
+        if isinstance(self._transport, httpx.MockTransport):
+            return await original_send(self, request, *args, **kwargs)
+        raise httpx.ConnectError(f"Blocked outbound request in test: {request.url}")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", _guarded_send)
+
+
+def _make_client(tmp_path: Path) -> tuple[TestClient, dict[str, str]]:
+    settings = Settings(
+        _env_file=None,
+        device_token="secret-tok",
+        gemini_api_key="",
+        github_token="",
+        data_dir=tmp_path,
+        allow_mock_ai=True,
+    )
+    app = create_app(settings)
+    return TestClient(app), {"Authorization": "Bearer secret-tok"}
+
+
+def test_rt_drills_progression_adapts_to_rwy_05_and_23():
+    wx23 = parse_ehle_metar("EHLE 131225Z 24011KT 9999 FEW030 10/04 Q1018")
+    drills23 = list_rt_drills(wx23)
+    assert len(drills23) == 11
+    assert tuple(d.id for d in drills23) == RT_DRILL_IDS
+    assert drills23[0].level_badge == "BASICS"
+    assert drills23[9].level_badge == "URGENCY"
+    assert drills23[10].level_badge == "MAYDAY"
+    assert "RWY 23" in drills23[3].situation
+    assert "right-hand" in drills23[2].situation.lower()
+    assert "1018" in drills23[1].example_call
+
+    wx05 = parse_ehle_metar("EHLE 131225Z 06012KT 9999 FEW030 08/04 Q1004")
+    drills05 = list_rt_drills(wx05)
+    assert "RWY 05" in drills05[3].situation
+    assert "left-hand" in drills05[2].situation.lower()
+    assert "1004" in drills05[1].example_call
+
+    assert get_rt_drill("pan_pan_urgency", wx23).stage_num == 9
+    assert get_rt_drill("unknown_stage", wx23).id == "rt_basics"
+    assert get_rt_drill(None, wx23).id == "rt_basics"
+
+
+def test_rt_drill_endpoints_screens_example_audio_and_ptt_grading(tmp_path: Path):
+    client, headers = _make_client(tmp_path)
+
+    # 1. Catalog endpoint
+    resp = client.get("/api/v1/rt_drills", headers=headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body["drills"]) == 11
+    assert body["drills"][0]["id"] == "rt_basics"
+    assert body["drills"][10]["id"] == "mayday_engine_failure"
+
+    # 2. Screen endpoint across all 11 stages in both portrait and landscape
+    for orient in ("portrait", "landscape"):
+        for page in (0, 3, 9, 10):
+            scr = client.get(f"/api/v1/screen/rt_drill?orientation={orient}&page={page}", headers=headers)
+            assert scr.status_code == 200
+            assert len(scr.content) == 48000
+            assert scr.headers["X-Pixel-Format"] == "1bit"
+            assert scr.headers["X-Orientation"] == orient
+            assert scr.headers["X-Total-Pages"] == "11"
+
+    # 3. Example spoken audio endpoint + PCM retrieval
+    ex = client.post("/api/v1/rt_drills/0/example_audio", headers=headers)
+    assert ex.status_code == 200
+    ex_data = ex.json()
+    assert ex_data["drill_id"] == "rt_basics"
+    assert ex_data["audio_id"].startswith("rt_ex_rt_basics_")
+    pcm = client.get(f"/api/v1/audio/{ex_data['audio_id']}", headers=headers)
+    assert pcm.status_code == 200
+    assert len(pcm.content) > 0 and len(pcm.content) % 2 == 0
+
+    # 4. PTT voice grading with explicit drill_id (mock mode)
+    ptt = client.post(
+        "/api/v1/voice/ptt?mode=rt_drill&drill_id=pan_pan_urgency",
+        content=b"RIFF0000WAVE",
+        headers=headers,
+    )
+    assert ptt.status_code == 200
+    ptt_json = ptt.json()
+    assert "PAN-PAN" in ptt_json["transcript_summary"]
+    assert "PH-HCC" in ptt_json["transcript_summary"]
+    ptt_pcm = client.get(f"/api/v1/audio/{ptt_json['audio_id']}", headers=headers)
+    assert ptt_pcm.status_code == 200 and len(ptt_pcm.content) > 0
+
+
+@pytest.mark.asyncio
+async def test_gemini_ptt_rt_drill_injects_scenario_context():
+    captured_payloads: list[dict] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "Roger Mayday, PH-HCC. Good distress call — clear position and POB."}
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(_handler)
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        svc = GeminiCoachService(
+            api_key="test-key",
+            model="gemini-4-hydrogen",
+            tts_model="gemini-2.5-flash-preview-tts",
+            allow_mock=False,
+            client=http_client,
+        )
+        wx = parse_ehle_metar("EHLE 131225Z 24011KT 9999 FEW030 10/04 Q1018")
+        mayday = get_rt_drill("mayday_engine_failure", wx)
+        reply_text, pages = await svc.answer_voice_ptt(
+            b"RIFF0000WAVE",
+            "rt_drill",
+            ProgressLog(),
+            "Cabri G2 CFI",
+            weather=wx,
+            rt_drill=mayday,
+        )
+        assert "Mayday" in reply_text
+        assert len(pages) >= 1
+        assert len(captured_payloads) == 1
+        prompt_text = captured_payloads[0]["contents"][0]["parts"][0]["text"]
+        assert "10. MAYDAY: ENGINE FAILURE" in prompt_text
+        assert "PH-HCC" in prompt_text
+        assert "MAYDAY, MAYDAY, MAYDAY" in prompt_text

@@ -17,6 +17,7 @@ from app.models import (
     ProgressLog,
     QuizData,
 )
+from app.rt_drills import RtDrillStage
 
 
 def _clip_segment(
@@ -717,6 +718,82 @@ class EinkRenderer:
         y = self._draw_header(draw, w, title, f"P {page_idx + 1}/{max(1, total_pages)}")
         cw, cy_max = self._draw_softkeys(draw, w, h, orientation, ["Play Audio", "Next Pg", "RT Mode", "Home"])
         self._draw_fitted_wrapped(draw, page_text, 18, y + 12, cw - 36, cy_max - 8)
+        return img
+
+    def render_rt_drill(
+        self,
+        stage: RtDrillStage,
+        index: int,
+        total: int,
+        orientation: Orientation = "portrait",
+        cursor: int | None = None,
+    ) -> Image.Image:
+        """Render a progressive EHLE Radio Telephony (RT) training card with situation, task, and phraseology."""
+        img, draw, w, h = self._canvas(orientation)
+        header_title = f"RT TRAINER • {stage.level_badge}"
+        y = self._draw_header(draw, w, header_title, f"{index + 1}/{max(1, total)}")
+        cw, cy_max = self._draw_softkeys(
+            draw, w, h, orientation, ["Prev", "Next", "Example", "ATIS"], active_idx=cursor
+        )
+
+        # Compact black banner: Stage Title + Frequency/RWY
+        is_emerg = stage.level_badge in ("URGENCY", "MAYDAY")
+        banner_h = 62 if orientation == "portrait" else 52
+        draw.rounded_rectangle(
+            [14, y + 6, cw - 14, y + 6 + banner_h],
+            radius=7,
+            fill=(0 if is_emerg else 255),
+            outline=0,
+            width=(3 if is_emerg else 2),
+        )
+        bfg = 255 if is_emerg else 0
+        draw.text(
+            (24, y + 12),
+            self._truncate_to_width(draw, stage.title, self.f_b_md if orientation == "portrait" else self.f_b_sm, cw - 48),
+            fill=bfg,
+            font=(self.f_b_md if orientation == "portrait" else self.f_b_sm),
+        )
+        draw.text(
+            (24, y + (40 if orientation == "portrait" else 31)),
+            self._truncate_to_width(draw, stage.frequency_label, self.f_mono, cw - 48),
+            fill=bfg,
+            font=self.f_mono,
+        )
+
+        # Bottom PTT call-to-action strip
+        cta_h = 32
+        cta_y0 = cy_max - cta_h - 4
+        draw.rounded_rectangle([14, cta_y0, cw - 14, cy_max - 4], radius=6, fill=0)
+        cta_txt = "HOLD PTT TO TRANSMIT — ATC WILL RESPOND & GRADE"
+        draw.text(
+            (24, cta_y0 + 7),
+            self._truncate_to_width(draw, cta_txt, self.f_b_xs, cw - 48),
+            fill=255,
+            font=self.f_b_xs,
+        )
+
+        # Body content: Situation + Your Task + Phraseology Checklist (auto-fitted so zero text clips!)
+        checklist_md = "\n".join(f"- {item}" for item in stage.checklist)
+        body = (
+            f"# SITUATION\n{stage.situation}\n\n"
+            f"# YOUR TASK\n{stage.task}\n\n"
+            f"# PHRASEOLOGY GUIDE\n{checklist_md}"
+        )
+        body_y = y + 6 + banner_h + 10
+        self._draw_fitted_wrapped(
+            draw,
+            body,
+            18,
+            body_y,
+            cw - 36,
+            cta_y0 - 6,
+            tiers=[
+                (self.f_sm, self.f_b_sm, 22),
+                (self.f_xs, self.f_b_xs, 18),
+                (self.f_13, self.f_b_xxs, 16),
+                (self.f_xxs, self.f_b_xxs, 14),
+            ],
+        )
         return img
 
     def render_ehle_atis(
