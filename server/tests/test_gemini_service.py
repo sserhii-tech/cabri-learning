@@ -217,3 +217,59 @@ async def test_mock_mode_works_without_api_key():
     assert len(quiz.questions) == 4
     assert "EHLE" in reply and len(pages) >= 1
     assert len(pcm) > 0 and len(pcm) % 2 == 0
+
+
+async def test_tts_decodes_wav_container_and_falls_back_on_timeout():
+    import io
+    import wave
+
+    # Build a valid 24 kHz mono 16-bit WAV container (matching gemini-3.8-flash-tts output)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(b"\x01\x04" * 2400)
+    wav_bytes = buf.getvalue()
+
+    attempted_models: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempted_models.append(request.url.path)
+        if "gemini-2.5-flash-preview-tts" in request.url.path:
+            raise httpx.ReadTimeout("simulated preview TTS stall")
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "inlineData": {
+                                        "mimeType": "audio/wav",
+                                        "data": base64.b64encode(wav_bytes).decode("ascii"),
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        svc = GeminiCoachService(
+            api_key="test-key",
+            model="gemini-4-hydrogen",
+            tts_model="gemini-2.5-flash-preview-tts",
+            allow_mock=False,
+            client=client,
+        )
+        pcm_16k = await svc.synthesize_pcm16("Lelystad Tower, PH-HCC, radio check.")
+
+    assert len(attempted_models) == 2
+    assert "gemini-2.5-flash-preview-tts" in attempted_models[0]
+    assert "gemini-3.8-flash-tts" in attempted_models[1]
+    assert len(pcm_16k) == 3200  # 2400 samples @ 24kHz -> 1600 samples @ 16kHz -> 3200 bytes
+

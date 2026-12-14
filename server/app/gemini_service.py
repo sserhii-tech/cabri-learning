@@ -1,10 +1,15 @@
 import base64
+import io
+import logging
 import math
 import re
 import struct
+import wave
 import httpx
 from app.models import EhleWeather, LessonData, MissionEvaluation, MsfsFlightDebrief, ProgressLog, QuizData, QuizQuestion
 from app.rt_drills import EhleFrequency, RtDrillStage
+
+logger = logging.getLogger("cabri_bridge.gemini")
 
 
 def extract_quiz_json(text: str) -> QuizData:
@@ -49,6 +54,35 @@ def resample_pcm16_mono(pcm: bytes, src_rate: int, dst_rate: int = 16000) -> byt
         val = int(round(s0 + (s1 - s0) * frac))
         out.append(max(-32768, min(32767, val)))
     return struct.pack(f"<{len(out)}h", *out)
+
+
+def decode_tts_audio_to_pcm16_16k(raw_bytes: bytes, mime_type: str = "") -> bytes:
+    """Decode Gemini TTS output (either RIFF/WAVE container or raw L16 PCM) to 16 kHz mono PCM16."""
+    if not raw_bytes:
+        return b""
+    is_wav = (len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE") or (
+        "wav" in (mime_type or "").lower()
+    )
+    if is_wav:
+        with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
+            n_channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            src_rate = wf.getframerate()
+            frames = wf.readframes(wf.getnframes())
+        if sampwidth != 2 or not frames:
+            return b""
+        if n_channels == 2:
+            total_pairs = len(frames) // 4
+            stereo = struct.unpack(f"<{total_pairs * 2}h", frames[: total_pairs * 4])
+            mono = [(stereo[2 * i] + stereo[2 * i + 1]) // 2 for i in range(total_pairs)]
+            pcm_mono = struct.pack(f"<{len(mono)}h", *mono)
+        else:
+            pcm_mono = frames
+        return resample_pcm16_mono(pcm_mono, src_rate=src_rate, dst_rate=16000)
+
+    rate_m = re.search(r"rate=(\d+)", mime_type or "")
+    src_rate = int(rate_m.group(1)) if rate_m else 24000
+    return resample_pcm16_mono(raw_bytes, src_rate=src_rate, dst_rate=16000)
 
 
 def generate_tone_pcm16(freq_hz: float = 660.0, duration_s: float = 0.25, sample_rate: int = 16000) -> bytes:
@@ -281,6 +315,7 @@ class GeminiCoachService:
         system_text: str,
         model_override: str | None = None,
         extra_gen_config: dict | None = None,
+        timeout: float = 45.0,
     ) -> dict:
         model = model_override or self.model
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -294,9 +329,9 @@ class GeminiCoachService:
             payload["generationConfig"] = extra_gen_config
 
         if self._client is not None:
-            resp = await self._client.post(url, json=payload, headers=headers, timeout=45.0)
+            resp = await self._client.post(url, json=payload, headers=headers, timeout=timeout)
         else:
-            async with httpx.AsyncClient(timeout=45.0) as client:
+            async with httpx.AsyncClient(timeout=timeout) as client:
                 resp = await client.post(url, json=payload, headers=headers)
         resp.raise_for_status()
         return resp.json()
@@ -515,21 +550,29 @@ class GeminiCoachService:
     async def synthesize_pcm16(self, text: str) -> bytes:
         if not self.api_key:
             return generate_tone_pcm16(660.0, 0.35, 16000)
-        try:
-            data = await self._call_gemini(
-                [{"text": f"Read aloud clearly as an aviation flight instructor / ATC controller: {text[:900]}"}],
-                system_text="",
-                model_override=self.tts_model,
-                extra_gen_config={"responseModalities": ["AUDIO"]},
-            )
-            for part in self._extract_parts(data):
-                inline = part.get("inlineData")
-                if inline and inline.get("data"):
-                    raw_pcm = base64.b64decode(inline["data"])
-                    mime = inline.get("mimeType", "")
-                    rate_m = re.search(r"rate=(\d+)", mime)
-                    src_rate = int(rate_m.group(1)) if rate_m else 24000
-                    return resample_pcm16_mono(raw_pcm, src_rate=src_rate, dst_rate=16000)
-        except Exception:
-            pass
+        candidates: list[str] = []
+        for m in (self.tts_model, "gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"):
+            if m and m not in candidates:
+                candidates.append(m)
+        prompt_parts = [
+            {"text": f"Read aloud clearly as an aviation flight instructor / ATC controller: {text[:900]}"}
+        ]
+        for model_name in candidates:
+            try:
+                data = await self._call_gemini(
+                    prompt_parts,
+                    system_text="",
+                    model_override=model_name,
+                    extra_gen_config={"responseModalities": ["AUDIO"]},
+                    timeout=15.0,
+                )
+                for part in self._extract_parts(data):
+                    inline = part.get("inlineData")
+                    if inline and inline.get("data"):
+                        raw_audio = base64.b64decode(inline["data"])
+                        pcm16 = decode_tts_audio_to_pcm16_16k(raw_audio, inline.get("mimeType", ""))
+                        if pcm16:
+                            return pcm16
+            except Exception as exc:
+                logger.warning("TTS model %s failed (%s); trying fallback", model_name, exc)
         return generate_tone_pcm16(520.0, 0.25, 16000)
