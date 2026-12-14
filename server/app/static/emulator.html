@@ -61,6 +61,7 @@
     <span id="activeProfileBadge" class="pill-badge">Profile: —</span>
     <button id="openSettingsBtn" class="btn-primary">⚙ Settings &amp; Profiles</button>
     <button id="einkSettingsBtn">E-Ink Settings</button>
+    <button id="progressBtn">My Progress</button>
     <button id="checklistsBtn">Checklists</button>
     <button id="msfsDebriefBtn">MSFS Debrief</button>
     <button id="missionBriefBtn">Instructor Brief</button>
@@ -679,6 +680,17 @@ async function handleSoftkey(idx) {
     if (idx === 2) { state.orientation = "landscape"; await fetchScreen("cabri_limits"); }
     if (idx === 3) { state.orientation = "portrait"; await fetchScreen("cabri_flows"); }
     if (idx === 4) { state.orientation = "portrait"; await fetchScreen("weak_spots"); }
+  } else if (state.screen === "progress") {
+    if (idx === 0) { state.page = 0; await fetchScreen("progress"); }
+    if (idx === 1) { state.page = 1; await fetchScreen("progress"); }
+    if (idx === 2) {
+      if (state.offline) { log("Wi-Fi required to sync progress."); return; }
+      drawEinkLoadingBanner("Syncing GitHub Progress...");
+      await fetchScreen("progress", { force_refresh: "true" });
+      playChime("complete");
+      log("Pulled latest progress from GitHub.");
+    }
+    if (idx === 3) { state.orientation = "portrait"; state.page = 0; await fetchScreen("home"); }
   } else if (state.screen === "settings") {
     if (idx === 0 && state.profiles.length > 0) {
       const cur = state.profiles.findIndex(p => p.id === state.activeProfileId);
@@ -863,12 +875,27 @@ async function handleSoftkey(idx) {
         state.cursor = RT_DEFAULT_FREQ_IDX[state.page] ?? 2;
         closeLiveWs();
         await fetchScreen("rt_drill");
-      } else if (liveWs && liveWs.readyState === WebSocket.OPEN && liveWsReady) {
-        state.busy = true;
-        bezelEl.classList.add("busy");
-        pttBtn.classList.add("thinking");
-        liveWs.send(JSON.stringify({ type: "finish_drill" }));
-        log("[LIVE WS] Requesting final drill grade & feedback...");
+      } else if (state.rtMode) {
+        if (liveWs && liveWs.readyState === WebSocket.OPEN && liveWsReady) {
+          drawEinkLoadingBanner("Grading RT Drill...");
+          log("[LIVE WS] Requesting final drill grade & feedback...");
+          const wsOk = await new Promise((resolve) => {
+            liveGradeResolver = resolve;
+            liveWs.send(JSON.stringify({ type: "finish_drill" }));
+            setTimeout(() => {
+              if (liveGradeResolver === resolve) {
+                liveGradeResolver = null;
+                resolve(false);
+              }
+            }, 12000);
+          });
+          if (!wsOk) {
+            log("[LIVE WS] Grade fallback -> HTTP /rt_drills/grade");
+            await gradeRtDrillHttp();
+          }
+        } else {
+          await gradeRtDrillHttp();
+        }
       } else {
         state.rtMode = !state.rtMode;
         log(`PTT Mode -> ${state.rtMode ? "EHLE RT Drill" : "Coach Q&A"}`);
@@ -944,6 +971,7 @@ homeBtn.addEventListener("dblclick", () => {
 document.getElementById("openSettingsBtn").addEventListener("click", openSettingsModal);
 document.getElementById("closeSettingsBtn").addEventListener("click", closeSettingsModal);
 document.getElementById("einkSettingsBtn").addEventListener("click", () => { state.orientation = "portrait"; fetchScreen("settings"); });
+document.getElementById("progressBtn").addEventListener("click", () => { state.orientation = "portrait"; state.page = 0; fetchScreen("progress"); });
 document.getElementById("checklistsBtn").addEventListener("click", () => { state.orientation = "portrait"; fetchScreen("checklist"); });
 async function openMissionBrief() {
   if (state.offline) {
@@ -975,12 +1003,12 @@ document.getElementById("idleBtn").addEventListener("click", () => { state.orien
 document.getElementById("syncOfflineBtn").addEventListener("click", () => withBusy("Syncing Offline Pack...", syncOfflinePack));
 document.getElementById("offlineToggle").addEventListener("change", (e) => { state.offline = e.target.checked; log(`Mode: ${state.offline ? "OFFLINE" : "ONLINE"}`); fetchScreen(state.screen); });
 function encoderMenuSize(screenId) {
-  if (screenId === "home") return 6;
+  if (screenId === "home") return 7;
   if (screenId === "kneepad") return 5;
   if (screenId === "comms" || screenId === "sim_practice") return 4;
   if (screenId === "rt_drill") return EHLE_FREQ_IDS.length;
   if (screenId === "checklist") return Math.max(1, state.totalPages);
-  if (screenId === "lesson" || screenId === "ptt" || screenId === "msfs_debrief" || screenId === "mission") return 0;
+  if (screenId === "lesson" || screenId === "ptt" || screenId === "msfs_debrief" || screenId === "mission" || screenId === "progress") return 0;
   if (screenId === "idle") return 0;
   return 4;
 }
@@ -1044,8 +1072,15 @@ document.getElementById("encPush").addEventListener("click", () => {
       await fetchScreen("kneepad");
     } else if (state.screen === "home" && state.cursor === 5) {
       state.orientation = "portrait";
+      state.page = 0;
+      state.cursor = 0;
+      await fetchScreen("progress");
+    } else if (state.screen === "home" && state.cursor === 6) {
+      state.orientation = "portrait";
       state.cursor = 0;
       await fetchScreen("settings");
+    } else if (state.screen === "progress") {
+      await handleSoftkey(2);
     } else if (state.screen === "checklist") {
       const lid = state.checklistIds[state.checklistIdx];
       const resp = await fetch(apiUrl(`/api/v1/checklists/${encodeURIComponent(lid)}/toggle?item=${state.cursor}`), {
@@ -1200,10 +1235,36 @@ const RT_DRILL_IDS = [
 const EHLE_FREQ_IDS = ["atis", "del", "twr", "info", "guard"];
 const RT_DEFAULT_FREQ_IDX = [1, 1, 2, 2, 2, 3, 2, 2, 2, 2, 2];
 
+async function gradeRtDrillHttp() {
+  if (state.offline) { log("Wi-Fi required to grade RT drill."); return; }
+  stopPcmAudio();
+  drawEinkLoadingBanner("Grading RT Drill...");
+  const stageIdx = state.rtStageIdx || 0;
+  const fId = EHLE_FREQ_IDS[state.cursor] || "";
+  const qs = fId ? `?freq=${encodeURIComponent(fId)}` : "";
+  const resp = await fetch(apiUrl(`/api/v1/rt_drills/${stageIdx}/grade${qs}`), {
+    method: "POST",
+    headers: authHeaders(),
+  });
+  if (!resp.ok) {
+    log(`RT grade error (${resp.status})`);
+    return;
+  }
+  const data = await resp.json();
+  state.replyId = data.reply_id;
+  state.audioId = data.audio_id || "";
+  state.rtDrillComplete = true;
+  state.page = 0;
+  state.orientation = "portrait";
+  playChime("complete");
+  await fetchScreen("ptt");
+  if (state.audioId) await playPcmAudio(state.audioId);
+}
+
 // Live Radio WebSocket streaming state (Gemini Live 16kHz PCM relay)
 let liveWs = null, liveWsKey = "", liveWsReady = false, liveAudioCtx = null;
 let liveMicStream = null, liveProcessor = null, liveMicSource = null;
-let liveNextPlayTime = 0, liveUsingWsForTurn = false;
+let liveNextPlayTime = 0, liveUsingWsForTurn = false, liveGradeResolver = null;
 
 function wsUrl(path) {
   const http = apiUrl(path);
@@ -1292,9 +1353,19 @@ async function ensureLiveWs(mode, drillId, freqId = "") {
             state.page = 0;
             await fetchScreen("ptt");
           }
+          if (liveGradeResolver) {
+            const res = liveGradeResolver;
+            liveGradeResolver = null;
+            res(true);
+          }
         } else if (msg.type === "error") {
           log(`[LIVE WS] Error: ${msg.message}`);
           clearTimeout(timer);
+          if (liveGradeResolver) {
+            const res = liveGradeResolver;
+            liveGradeResolver = null;
+            res(false);
+          }
           finish(false);
         }
       } catch {}
@@ -1304,6 +1375,11 @@ async function ensureLiveWs(mode, drillId, freqId = "") {
       clearTimeout(timer);
       liveWsReady = false;
       if (liveWs === sock) liveWs = null;
+      if (liveGradeResolver) {
+        const res = liveGradeResolver;
+        liveGradeResolver = null;
+        res(false);
+      }
       finish(false);
     };
   });

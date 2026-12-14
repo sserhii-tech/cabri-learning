@@ -115,7 +115,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     state: dict = {
         "lessons": {},          # profile_id -> LessonData
         "quizzes": {},          # quiz_id -> QuizData
-        "ptt_replies": {},      # reply_id -> {title, pages, audio_id}
+        "ptt_replies": {},      # reply_id -> {title, pages, audio_id, mode, drill_complete}
+        "rt_turns": {},         # (profile_id, drill_id) -> list[(student_txt, atc_txt)]
         "audio_clips": {},      # audio_id -> bytes (16kHz 16-bit mono PCM)
         "audio_tasks": {},      # audio_id -> asyncio.Task (in-flight background TTS)
         "github_services": {},  # profile_id -> (key, GithubSyncService)
@@ -757,7 +758,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "title": reply_title,
             "pages": pages,
             "audio_id": audio_id,
+            "mode": mode,
+            "drill_complete": False,
         }
+        if mode == "rt_drill" and rt_drill is not None:
+            rt_key = (prof.id, rt_drill.id)
+            state["rt_turns"].setdefault(rt_key, []).append(("(voice transmission)", reply_text))
+            state["rt_turns"][rt_key] = state["rt_turns"][rt_key][-8:]
         return {
             "reply_id": reply_id,
             "pages": len(pages),
@@ -814,6 +821,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "drill_complete": drill_complete,
             }
 
+        rt_key = (prof.id, rt_drill.id if rt_drill is not None else "general")
+
+        def _on_live_turn(student_txt: str, atc_txt: str) -> None:
+            if mode == "rt_drill":
+                state["rt_turns"].setdefault(rt_key, []).append((student_txt, atc_txt))
+                state["rt_turns"][rt_key] = state["rt_turns"][rt_key][-8:]
+
+        async def _grade_live_drill(
+            session_turns: list[tuple[str, str]],
+            active_freq,
+        ) -> tuple[str, list[str], bytes]:
+            stage = rt_drill or list_rt_drills(wx)[0]
+            turns_to_grade = session_turns or list(state["rt_turns"].get(rt_key, []))
+            grade_text, pages = await gemini.grade_rt_drill(
+                stage,
+                wx,
+                turns_to_grade,
+                tuned_freq=active_freq or tuned_freq,
+            )
+            pcm16 = await gemini.synthesize_pcm16(grade_text)
+            state["rt_turns"].pop(rt_key, None)
+            return grade_text, pages, pcm16
+
         ws_connect_override = getattr(app.state, "live_ws_connect", None)
         await run_live_voice_session(
             ws,
@@ -828,6 +858,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             tuned_freq=tuned_freq,
             store_reply=_store_live_reply,
             ws_connect=ws_connect_override,
+            on_turn=_on_live_turn,
+            grade_fn=_grade_live_drill if mode == "rt_drill" else None,
         )
 
     @app.get("/api/v1/rt_drills", dependencies=[Depends(require_token)])
@@ -868,6 +900,64 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if audio_id not in state["audio_clips"] and not audio_cache.has(audio_id) and audio_id not in state["audio_tasks"]:
             _start_tts_background(audio_id, stage.example_call, persist=True)
         return {"audio_id": audio_id, "drill_id": stage.id, "example_call": stage.example_call}
+
+    @app.post("/api/v1/rt_drills/{stage_idx}/grade", dependencies=[Depends(require_token)])
+    async def rt_drill_grade(
+        stage_idx: int,
+        freq: str | None = Query(default=None),
+        prof: ProfileConfig = Depends(resolve_profile),
+    ):
+        wx = await weather_svc.get_weather()
+        drills = list_rt_drills(wx)
+        idx = max(0, min(stage_idx, len(drills) - 1))
+        stage = drills[idx]
+        tuned_freq = get_ehle_frequency(freq) if freq else get_ehle_frequency(stage.default_freq_id)
+        rt_key = (prof.id, stage.id)
+        turns = list(state["rt_turns"].get(rt_key, []))
+        grade_text, pages = await gemini.grade_rt_drill(stage, wx, turns, tuned_freq=tuned_freq)
+        state["rt_turns"].pop(rt_key, None)
+
+        reply_id = uuid.uuid4().hex[:10]
+        audio_id = uuid.uuid4().hex[:10]
+        _start_tts_background(audio_id, grade_text)
+        state["ptt_replies"][reply_id] = {
+            "title": f"RT GRADE • STAGE {stage.stage_num}",
+            "pages": pages,
+            "audio_id": audio_id,
+            "mode": "rt_drill",
+            "drill_complete": True,
+        }
+        return {
+            "reply_id": reply_id,
+            "pages": len(pages),
+            "audio_id": audio_id,
+            "drill_id": stage.id,
+            "drill_complete": True,
+            "summary": grade_text[:180],
+        }
+
+    @app.get("/api/v1/progress", dependencies=[Depends(require_token)])
+    async def get_progress(
+        force_refresh: bool = False,
+        prof: ProfileConfig = Depends(resolve_profile),
+    ):
+        progress, _ = await _get_context(prof, force_github=force_refresh)
+        summaries = _msfs_for(prof).list_summaries(limit=50)
+        mstate = _missions_for(prof).load()
+        passed_missions = len(
+            {ev.mission_id for ev in mstate.evaluations.values() if ev.verdict == "PASS"}
+        )
+        scores = [s.overall_score for s in summaries]
+        return {
+            "profile_id": prof.id,
+            "progress": progress.model_dump(),
+            "completed_count": len(progress.completed_days),
+            "total_days": 37,
+            "msfs_flight_count": len(summaries),
+            "latest_msfs_score": scores[0] if scores else None,
+            "best_msfs_score": max(scores) if scores else None,
+            "passed_missions": passed_missions,
+        }
 
     @app.get("/api/v1/ehle/atis", dependencies=[Depends(require_token)])
     async def ehle_atis(include_audio: bool = False, force_refresh: bool = False):
@@ -937,8 +1027,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         list_id: str = "preflight",
         volume: int = 70,
         msfs_url: str = "",
+        force_refresh: bool = False,
     ):
-        progress, instructions = await _get_context(prof)
+        progress, instructions = await _get_context(prof, force_github=force_refresh)
         wx = await weather_svc.get_weather()
 
         if screen_id == "home":
@@ -1083,6 +1174,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return renderer.render_cabri_flows(orientation, cursor=cursor), orientation, "1bit", 1, ""
         if screen_id == "weak_spots":
             return renderer.render_weak_spots(progress, orientation, cursor=cursor), orientation, "1bit", 1, ""
+        if screen_id == "progress":
+            summaries = _msfs_for(prof).list_summaries(limit=50)
+            scores = [s.overall_score for s in summaries]
+            mstate = _missions_for(prof).load()
+            passed_missions = len(
+                {ev.mission_id for ev in mstate.evaluations.values() if ev.verdict == "PASS"}
+            )
+            return (
+                renderer.render_progress(
+                    progress,
+                    profile_label=prof.id,
+                    page_idx=page,
+                    orientation=orientation,
+                    flight_count=len(summaries),
+                    latest_msfs_score=(scores[0] if scores else None),
+                    best_msfs_score=(max(scores) if scores else None),
+                    passed_missions=passed_missions,
+                    sync_label=("GitHub" if prof.sync_github else "Local"),
+                ),
+                orientation,
+                "1bit",
+                2,
+                "",
+            )
         if screen_id == "mission":
             mstore = _missions_for(prof)
             mstate = mstore.load()
@@ -1178,6 +1293,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         list_id: str = "preflight",
         volume: int = Query(default=70, ge=0, le=100),
         msfs_url: str = "",
+        force_refresh: bool = False,
         prof: ProfileConfig = Depends(resolve_profile),
     ):
         img, actual_orient, fmt, total_pages, audio_id = await _render_screen_image(
@@ -1197,6 +1313,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             list_id=list_id,
             volume=volume,
             msfs_url=msfs_url,
+            force_refresh=force_refresh,
         )
         return _frame_response(img, actual_orient, fmt, total_pages=total_pages, audio_id=audio_id)
 

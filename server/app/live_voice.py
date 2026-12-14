@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import uuid
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 import websockets
 from fastapi import WebSocket, WebSocketDisconnect
@@ -256,6 +256,8 @@ async def run_live_voice_session(
     store_reply: Callable[[str, str, list[str], bytes, bool], None],
     tuned_freq: EhleFrequency | None = None,
     ws_connect: Any | None = None,
+    on_turn: Callable[[str, str], None] | None = None,
+    grade_fn: Callable[[list[tuple[str, str]], EhleFrequency | None], Awaitable[tuple[str, list[str], bytes]]] | None = None,
 ) -> None:
     """Bridge a client WebSocket (raw 16 kHz PCM binary + tiny JSON control) to Gemini Live API."""
     cur_freq = tuned_freq or (get_ehle_frequency(rt_drill.default_freq_id) if rt_drill else get_ehle_frequency("twr"))
@@ -306,6 +308,7 @@ async def run_live_voice_session(
 
             stop_event = asyncio.Event()
             active_freq_box: list[EhleFrequency | None] = [cur_freq]
+            session_turns: list[tuple[str, str]] = []
             turn_state = {
                 "count": 0,
                 "target": rt_drill.expected_turns if rt_drill is not None else 2,
@@ -430,29 +433,65 @@ async def run_live_voice_session(
                                 ptt_active = False
                                 await gemini_ws.send(json.dumps({"realtimeInput": {"activityEnd": {}}}))
                             turn_state["force_complete"] = True
-                            await gemini_ws.send(
-                                json.dumps(
+                            if grade_fn is not None:
+                                try:
+                                    grade_text, pages, pcm16 = await grade_fn(list(session_turns), active_freq_box[0])
+                                except Exception as exc:
+                                    logger.warning("RT grade_fn failed (%s); falling back to quick summary", exc)
+                                    grade_text = (
+                                        f"## RT GRADE: COMPLETE\n"
+                                        f"- Good practice on {rt_drill.title if rt_drill else 'EHLE RT'}.\n"
+                                        f"- Keep WHO-WHERE-WHAT, ATIS {weather.atis_phonetic}, and QNH {weather.qnh_hpa} sharp."
+                                    )
+                                    pages = paginate_markdown(grade_text)
+                                    pcm16 = b""
+                                cur_f = active_freq_box[0]
+                                title = (
+                                    f"RT GRADE • STAGE {rt_drill.stage_num}"
+                                    if rt_drill is not None
+                                    else "RT DRILL GRADE"
+                                )
+                                reply_id = uuid.uuid4().hex[:10]
+                                store_reply(reply_id, title, pages, pcm16, True)
+                                if pcm16:
+                                    for off in range(0, len(pcm16), 4096):
+                                        await ws.send_bytes(pcm16[off : off + 4096])
+                                await ws.send_json(
                                     {
-                                        "clientContent": {
-                                            "turns": [
-                                                {
-                                                    "role": "user",
-                                                    "parts": [
-                                                        {
-                                                            "text": (
-                                                                "[DRILL WRAP-UP: The student has finished this RT drill and is requesting feedback now. "
-                                                                "Stop ATC roleplay completely. Give a concise, encouraging Flight Instructor debrief: "
-                                                                "what they did well, any missed WHO/WHERE/WHAT or readback element, and end with 'Drill complete!']"
-                                                            )
-                                                        }
-                                                    ],
-                                                }
-                                            ],
-                                            "turnComplete": True,
-                                        }
+                                        "type": "turn_complete",
+                                        "reply_id": reply_id,
+                                        "pages": len(pages),
+                                        "transcript": grade_text,
+                                        "input_transcript": "",
+                                        "freq": cur_f.id if cur_f else "twr",
+                                        "drill_complete": True,
+                                        "turn_num": turn_state["count"],
                                     }
                                 )
-                            )
+                            else:
+                                await gemini_ws.send(
+                                    json.dumps(
+                                        {
+                                            "clientContent": {
+                                                "turns": [
+                                                    {
+                                                        "role": "user",
+                                                        "parts": [
+                                                            {
+                                                                "text": (
+                                                                    "[DRILL WRAP-UP: The student has finished this RT drill and is requesting feedback now. "
+                                                                    "Stop ATC roleplay completely. Give a concise, encouraging Flight Instructor debrief: "
+                                                                    "what they did well, any missed WHO/WHERE/WHAT or readback element, and end with 'Drill complete!']"
+                                                                )
+                                                            }
+                                                        ],
+                                                    }
+                                                ],
+                                                "turnComplete": True,
+                                            }
+                                        }
+                                    )
+                                )
                         elif mtype == "text_turn":
                             text_prompt = str(payload.get("text", "")).strip()
                             if text_prompt:
@@ -512,6 +551,9 @@ async def run_live_voice_session(
                             input_txt = "".join(in_transcript).strip()
                             if not transcript_txt:
                                 transcript_txt = "(Spoken ATC response completed.)"
+                            session_turns.append((input_txt, transcript_txt))
+                            if on_turn is not None:
+                                on_turn(input_txt, transcript_txt)
                             reply_id = uuid.uuid4().hex[:10]
                             display_md = (
                                 f"**You:** {input_txt}\n\n**ATC / Coach:** {transcript_txt}"

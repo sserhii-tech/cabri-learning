@@ -22,7 +22,8 @@ class LiveRadioClient {
   // Connect (or reuse existing open session if mode/drillId/profile match).
   // Returns true once bridge sends {"type":"ready"}.
   bool ensureConnected(const TabletConfig& cfg, const String& mode, const String& drillId = "",
-                       uint32_t timeoutMs = 4500, const String& freqId = "");
+                       uint32_t timeoutMs = 4500, const String& freqId = "",
+                       const String& baseUrlOverride = "");
   void disconnect();
   void loop();
 

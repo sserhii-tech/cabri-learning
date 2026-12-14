@@ -287,7 +287,7 @@ class StaticAudioCache:
     def _path_for(self, audio_id: str) -> Path | None:
         if not _SAFE_AUDIO_ID_RE.fullmatch(audio_id):
             return None
-        return self.cache_dir / f"{audio_id}.pcm"
+        return self.cache_dir / f"{audio_id}.v2.pcm"
 
     def get(self, audio_id: str) -> bytes | None:
         path = self._path_for(audio_id)

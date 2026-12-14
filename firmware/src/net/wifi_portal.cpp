@@ -221,9 +221,12 @@ String WifiPortal::buildHtmlPage() {
     h += F("</div>");
   }
   h += F("<h3 style='margin-top:18px'>2. Cabri Bridge &amp; MSFS Live Coach</h3>"
-         "<label>Bridge URL (Synology)</label><input name='bridge_url' value='");
+         "<label>Bridge URL (Remote HTTPS)</label><input name='bridge_url' value='");
   h += htmlEscape(cfg_ ? cfg_->bridgeUrl : "");
-  h += F("'><label>Device Bearer Token</label><input name='dev_token' value='");
+  h += F("'><label>Local LAN Bridge URL (optional, instant at home)</label><input name='bridge_lan' value='");
+  h += htmlEscape(cfg_ ? cfg_->bridgeLanUrl : "");
+  h += F("' placeholder='http://192.168.178.10:8742'><div class='hint'>Used automatically on home Wi-Fi (no TLS wait); falls back to HTTPS away from home.</div>"
+         "<label>Device Bearer Token</label><input name='dev_token' value='");
   h += htmlEscape(cfg_ ? cfg_->deviceToken : "");
   h += F("' placeholder='Paste DEVICE_TOKEN'><label>Pilot Profile ID</label><input name='profile_id' value='");
   h += htmlEscape(cfg_ ? cfg_->profileId : "alice");
@@ -291,6 +294,13 @@ void WifiPortal::startPortal(TabletConfig& cfg, ConfigStore& store) {
       bUrl.trim();
       while (bUrl.endsWith("/")) bUrl.remove(bUrl.length() - 1);
       if (!bUrl.isEmpty()) cfg_->bridgeUrl = bUrl;
+
+      if (server_.hasArg("bridge_lan")) {
+        String lanUrl = server_.arg("bridge_lan");
+        lanUrl.trim();
+        while (lanUrl.endsWith("/")) lanUrl.remove(lanUrl.length() - 1);
+        cfg_->bridgeLanUrl = lanUrl;
+      }
 
       String tok = server_.arg("dev_token");
       tok.trim();

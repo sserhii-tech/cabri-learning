@@ -38,8 +38,10 @@ bool LiveRadioClient::parseBridgeUrl(const String& bridgeUrl, bool& outSsl, Stri
 }
 
 bool LiveRadioClient::ensureConnected(const TabletConfig& cfg, const String& mode,
-                                      const String& drillId, uint32_t timeoutMs, const String& freqId) {
-  String key = cfg.bridgeUrl + "|" + cfg.profileId + "|" + mode + "|" + drillId;
+                                      const String& drillId, uint32_t timeoutMs, const String& freqId,
+                                      const String& baseUrlOverride) {
+  const String& baseUrl = baseUrlOverride.isEmpty() ? cfg.bridgeUrl : baseUrlOverride;
+  String key = baseUrl + "|" + cfg.profileId + "|" + mode + "|" + drillId;
   if (active_ && connected_ && ready_ && sessionKey_ == key) {
     if (!freqId.isEmpty()) {
       sendTune(freqId);
@@ -53,7 +55,7 @@ bool LiveRadioClient::ensureConnected(const TabletConfig& cfg, const String& mod
   String host;
   uint16_t port = 80;
   String basePath;
-  if (!parseBridgeUrl(cfg.bridgeUrl, useSsl, host, port, basePath)) {
+  if (!parseBridgeUrl(baseUrl, useSsl, host, port, basePath)) {
     return false;
   }
 

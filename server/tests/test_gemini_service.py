@@ -273,3 +273,48 @@ async def test_tts_decodes_wav_container_and_falls_back_on_timeout():
     assert "gemini-3.8-flash-tts" in attempted_models[1]
     assert len(pcm_16k) == 3200  # 2400 samples @ 24kHz -> 1600 samples @ 16kHz -> 3200 bytes
 
+
+@pytest.mark.asyncio
+async def test_tts_sends_clean_verbatim_text_without_meta_prompt():
+    captured_texts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_texts.append(body["contents"][0]["parts"][0]["text"])
+        raw_24k = b"\x00\x00" * 2400
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "inlineData": {
+                                        "mimeType": "audio/L16;rate=24000",
+                                        "data": base64.b64encode(raw_24k).decode("ascii"),
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        svc = GeminiCoachService(
+            api_key="test-key",
+            model="gemini-4-hydrogen",
+            tts_model="gemini-3.8-flash-tts",
+            allow_mock=False,
+            client=client,
+        )
+        await svc.synthesize_pcm16("## Coach Debrief\n- **Cleared** for takeoff runway 23.")
+
+    assert len(captured_texts) == 1
+    assert "read aloud" not in captured_texts[0].lower()
+    assert "atc controller" not in captured_texts[0].lower()
+    assert captured_texts[0] == "Coach Debrief Cleared for takeoff runway 23."
+
+

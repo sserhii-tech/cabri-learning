@@ -33,6 +33,7 @@ enum class AppScreen {
   CABRI_LIMITS,
   CABRI_FLOWS,
   WEAK_SPOTS,
+  PROGRESS,
   SETTINGS,
   PTT_REPLY,
   PORTAL,
@@ -62,6 +63,7 @@ class TabletApp {
   void handleEvent(const InputEvent& ev);
   void handlePttPress();
   void handlePttDebrief(int flightIndex);
+  void handleRtGrade();
 
   void navigateTo(AppScreen next, bool forceFull = false);
   void renderCurrentScreen(bool forceFull = false);
@@ -135,7 +137,7 @@ class TabletApp {
   uint32_t lastLiveWarmAttemptMs_ = 0;
 
   // Navigation cursors & paging
-  int homeCursor_ = 0;       // 0..5
+  int homeCursor_ = 0;       // 0..6
   int commsCursor_ = 0;      // 0..2
   int simCursor_ = 0;        // 0..2
   int kneepadCursor_ = 0;    // 0..4
@@ -145,6 +147,7 @@ class TabletApp {
   int rtDrillIdx_ = 0;
   int rtFreqIdx_ = 1; // 0=ATIS, 1=DEL, 2=TWR, 3=INFO, 4=GRD
   bool lessonIsOffline_ = false;
+  bool progressForceRefresh_ = false;
 
   // Quiz state
   String quizId_;
@@ -169,6 +172,7 @@ class TabletApp {
   String pttAudioId_;
   int pttPage_ = 0;
   int pttTotalPages_ = 1;
+  bool pttIsRt_ = false;
   bool pttDrillComplete_ = false;
 
   // MSFS Live Coach state

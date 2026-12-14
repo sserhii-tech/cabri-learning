@@ -104,8 +104,10 @@ void TabletApp::begin() {
   DebugLog::logf("=== CABRI G2 FLIGHT COACH TABLET ===");
 
   store_.load(cfg_);
-  DebugLog::logf("[CFG] Bridge=%s Profile=%s MSFS=%s Vol=%d%% WiFiNets=%u",
-                 cfg_.bridgeUrl.c_str(), cfg_.profileId.c_str(), cfg_.msfsUrl.c_str(),
+  DebugLog::logf("[CFG] Bridge=%s LanBridge=%s Profile=%s MSFS=%s Vol=%d%% WiFiNets=%u",
+                 cfg_.bridgeUrl.c_str(),
+                 cfg_.bridgeLanUrl.isEmpty() ? "(none)" : cfg_.bridgeLanUrl.c_str(),
+                 cfg_.profileId.c_str(), cfg_.msfsUrl.c_str(),
                  cfg_.volumePct, static_cast<unsigned>(cfg_.wifiNets.size()));
 
   // CRITICAL HARDWARE ORDER:
@@ -159,6 +161,7 @@ void TabletApp::begin() {
     // or connect right now so Home loads immediately when she presses a key:
     online_ = wifi_.connectSaved(cfg_, store_, 4500);
     if (online_) {
+      bridge_.probeFastEndpoint(cfg_);
       startDebugServer();
       bridge_.flushOfflineQueue(cfg_);
     }
@@ -174,6 +177,7 @@ void TabletApp::begin() {
   if (online_) {
     DebugLog::logf("[NET] Connected: %s (%s, RSSI %d dBm)",
                    wifi_.connectedSsid().c_str(), wifi_.localIp().c_str(), WiFi.RSSI());
+    bridge_.probeFastEndpoint(cfg_);
     startDebugServer();
     int flushed = bridge_.flushOfflineQueue(cfg_);
     if (flushed > 0) {
@@ -231,7 +235,8 @@ void TabletApp::loop() {
     lastLiveWarmAttemptMs_ = millis();
     String drillId = String(kRtDrillIds[constrain(rtDrillIdx_, 0, NUM_RT_DRILLS - 1)]);
     String freqId = String(kRtFreqIds[constrain(rtFreqIdx_, 0, NUM_RT_FREQS - 1)]);
-    liveRadio_.ensureConnected(cfg_, "rt_drill", drillId, 5500, freqId);
+    liveRadio_.ensureConnected(cfg_, "rt_drill", drillId, 5500, freqId,
+                               bridge_.activeBaseUrl(cfg_));
   }
 
   // Periodic Live Coach polling when active
@@ -262,6 +267,7 @@ void TabletApp::loop() {
       if (online_) {
         DebugLog::logf("[NET] Switched AP -> %s (%s, RSSI %d dBm)",
                        wifi_.connectedSsid().c_str(), wifi_.localIp().c_str(), WiFi.RSSI());
+        bridge_.probeFastEndpoint(cfg_);
         input_.setPttLed(PttLedState::READY_DIM_GREEN);
         if (!wasOnline) {
           startDebugServer();
@@ -273,6 +279,7 @@ void TabletApp::loop() {
       online_ = wifi_.isConnected();
       if (wasOnline && !online_) {
         DebugLog::logf("[NET] Offline (no saved AP reachable)");
+        bridge_.resetConnection();
         input_.setPttLed(PttLedState::OFF);
       }
     }
@@ -431,11 +438,11 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
   switch (screen_) {
     case AppScreen::HOME: {
       if (ev.type == InputEventType::ENC_CW) {
-        homeCursor_ = (homeCursor_ + 1) % 6;
+        homeCursor_ = (homeCursor_ + 1) % 7;
         audio_.playChime(ChimeKind::TICK);
         renderCurrentScreen(false);
       } else if (ev.type == InputEventType::ENC_CCW) {
-        homeCursor_ = (homeCursor_ + 5) % 6;
+        homeCursor_ = (homeCursor_ + 6) % 7;
         audio_.playChime(ChimeKind::TICK);
         renderCurrentScreen(false);
       } else if (ev.type == InputEventType::ENC_PRESS) {
@@ -445,7 +452,8 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
         else if (homeCursor_ == 2) navigateTo(AppScreen::COMMS);
         else if (homeCursor_ == 3) navigateTo(AppScreen::SIM_PRACTICE);
         else if (homeCursor_ == 4) navigateTo(AppScreen::KNEEPAD);
-        else if (homeCursor_ == 5) navigateTo(AppScreen::SETTINGS);
+        else if (homeCursor_ == 5) { page_ = 0; navigateTo(AppScreen::PROGRESS); }
+        else if (homeCursor_ == 6) navigateTo(AppScreen::SETTINGS);
       } else if (ev.type == InputEventType::SOFTKEY_1) {
         audio_.playChime(ChimeKind::SELECT);
         startLesson(false);
@@ -951,6 +959,39 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
       break;
     }
 
+    case AppScreen::PROGRESS: {
+      if (ev.type == InputEventType::SOFTKEY_1) {
+        if (page_ != 0) {
+          page_ = 0;
+          audio_.playChime(ChimeKind::TICK);
+          renderCurrentScreen(false);
+        }
+      } else if (ev.type == InputEventType::SOFTKEY_2) {
+        if (page_ != 1) {
+          page_ = 1;
+          audio_.playChime(ChimeKind::TICK);
+          renderCurrentScreen(false);
+        }
+      } else if (ev.type == InputEventType::ENC_CW || ev.type == InputEventType::ENC_CCW) {
+        page_ = (page_ == 0) ? 1 : 0;
+        audio_.playChime(ChimeKind::TICK);
+        renderCurrentScreen(false);
+      } else if (ev.type == InputEventType::SOFTKEY_3 || ev.type == InputEventType::ENC_PRESS) {
+        audio_.playChime(ChimeKind::SELECT);
+        if (online_) {
+          progressForceRefresh_ = true;
+          display_.drawToast("Syncing latest progress...");
+          renderCurrentScreen(false);
+        } else {
+          display_.drawToast("Sync requires Wi-Fi");
+        }
+      } else if (ev.type == InputEventType::SOFTKEY_4) {
+        audio_.playChime(ChimeKind::SELECT);
+        navigateTo(AppScreen::HOME);
+      }
+      break;
+    }
+
     case AppScreen::SETTINGS: {
       if (ev.type == InputEventType::SOFTKEY_1) {
         cycleProfile();
@@ -994,7 +1035,7 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
           ++pttPage_;
           audio_.playChime(ChimeKind::TICK);
           renderCurrentScreen(false);
-        } else if (ev.type == InputEventType::SOFTKEY_2 && prevScreen_ == AppScreen::RT_DRILL && pttDrillComplete_) {
+        } else if (ev.type == InputEventType::SOFTKEY_2 && pttIsRt_ && pttDrillComplete_) {
           audio_.playChime(ChimeKind::SELECT);
           if (rtDrillIdx_ + 1 < NUM_RT_DRILLS) ++rtDrillIdx_;
           rtFreqIdx_ = kRtDefaultFreqIdx[rtDrillIdx_];
@@ -1005,7 +1046,7 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
         }
       } else if (ev.type == InputEventType::SOFTKEY_3) {
         // S3: Grade Drill (if active RT drill) or Retry (if already complete)
-        if (prevScreen_ == AppScreen::RT_DRILL) {
+        if (pttIsRt_) {
           if (pttDrillComplete_) {
             audio_.playChime(ChimeKind::SELECT);
             pttDrillComplete_ = false;
@@ -1013,31 +1054,8 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
             liveRadio_.disconnect();
             lastLiveWarmAttemptMs_ = 0;
             navigateTo(AppScreen::RT_DRILL);
-          } else if (liveRadio_.isReady()) {
-            audio_.playChime(ChimeKind::SELECT);
-            input_.setPttLed(PttLedState::THINKING_CYAN);
-            display_.drawToast("Grading RT drill...");
-            LiveTurnResult gRes = liveRadio_.finishDrillAndPlay(
-                audio_,
-                [this]() {
-                  input_.poll();
-                  InputEvent cancelEv;
-                  return input_.popEvent(cancelEv);
-                },
-                25000);
-            input_.setPttLed(PttLedState::READY_DIM_GREEN);
-            liveRadio_.disconnect();
-            if (gRes.ok && !gRes.replyId.isEmpty()) {
-              audio_.playChime(ChimeKind::COMPLETE);
-              pttReplyId_ = gRes.replyId;
-              pttAudioId_ = "live_" + gRes.replyId;
-              pttPage_ = 0;
-              pttTotalPages_ = max(1, gRes.pages);
-              pttDrillComplete_ = true;
-              renderCurrentScreen(false);
-            } else {
-              display_.drawToast("Grade unavailable");
-            }
+          } else {
+            handleRtGrade();
           }
         }
       } else if (ev.type == InputEventType::SOFTKEY_4) {
@@ -1083,7 +1101,8 @@ void TabletApp::handlePttPress() {
   if (!liveRadio_.isReady()) {
     input_.setPttLed(PttLedState::THINKING_CYAN);
   }
-  bool liveConnected = liveRadio_.ensureConnected(cfg_, mode, drillId, 6000, freqId);
+  bool liveConnected = liveRadio_.ensureConnected(cfg_, mode, drillId, 6000, freqId,
+                                                  bridge_.activeBaseUrl(cfg_));
   input_.poll();
   if (!input_.isPttHeld()) {
     input_.setPttLed(PttLedState::READY_DIM_GREEN);
@@ -1158,6 +1177,7 @@ void TabletApp::handlePttPress() {
         pttAudioId_ = "live_" + liveRes.replyId;
         pttPage_ = 0;
         pttTotalPages_ = max(1, liveRes.pages);
+        pttIsRt_ = (mode == "rt_drill");
         pttDrillComplete_ = liveRes.drillComplete;
         screen_ = AppScreen::PTT_REPLY;
         renderCurrentScreen(false);
@@ -1204,7 +1224,8 @@ void TabletApp::handlePttPress() {
   pttAudioId_ = res.audioId;
   pttPage_ = 0;
   pttTotalPages_ = max(1, res.pages);
-  pttDrillComplete_ = (mode == "rt_drill");
+  pttIsRt_ = (mode == "rt_drill");
+  pttDrillComplete_ = false;
   screen_ = AppScreen::PTT_REPLY;
   renderCurrentScreen(false);
 
@@ -1243,7 +1264,88 @@ void TabletApp::handlePttDebrief(int flightIndex) {
   pttAudioId_ = res.audioId;
   pttPage_ = 0;
   pttTotalPages_ = max(1, res.pages);
+  pttIsRt_ = false;
   pttDrillComplete_ = false;
+  screen_ = AppScreen::PTT_REPLY;
+  renderCurrentScreen(false);
+
+  if (!pttAudioId_.isEmpty()) {
+    bridge_.streamAudioToSpeaker(cfg_, pttAudioId_, audio_, [this]() {
+      input_.poll();
+      InputEvent cancelEv;
+      return input_.popEvent(cancelEv);
+    });
+  }
+}
+
+void TabletApp::handleRtGrade() {
+  if (!online_) {
+    audio_.playChime(ChimeKind::INCORRECT);
+    display_.drawToast("RT grading requires Wi-Fi");
+    return;
+  }
+  audio_.playChime(ChimeKind::SELECT);
+  input_.setPttLed(PttLedState::THINKING_CYAN);
+  display_.drawToast("Grading RT drill...");
+
+  // Drain any stray queued events before waiting for streamed audio
+  InputEvent staleEv;
+  while (input_.popEvent(staleEv)) {}
+
+  if (liveRadio_.isReady()) {
+    LiveTurnResult gRes = liveRadio_.finishDrillAndPlay(
+        audio_,
+        [this]() {
+          input_.poll();
+          InputEvent cancelEv;
+          return input_.popEvent(cancelEv);
+        },
+        15000);
+    liveRadio_.disconnect();
+    lastLiveWarmAttemptMs_ = 0;
+    if (gRes.ok && !gRes.replyId.isEmpty()) {
+      input_.setPttLed(PttLedState::READY_DIM_GREEN);
+      audio_.playChime(ChimeKind::COMPLETE);
+      pttReplyId_ = gRes.replyId;
+      pttAudioId_ = "live_" + gRes.replyId;
+      pttPage_ = 0;
+      pttTotalPages_ = max(1, gRes.pages);
+      pttIsRt_ = true;
+      pttDrillComplete_ = true;
+      screen_ = AppScreen::PTT_REPLY;
+      renderCurrentScreen(false);
+      return;
+    }
+    DebugLog::logf("[RT] Live WS grade failed (%s) -> HTTP /rt_drills/grade fallback",
+                   gRes.errorMessage.c_str());
+  }
+
+  String freqId = String(kRtFreqIds[constrain(rtFreqIdx_, 0, NUM_RT_FREQS - 1)]);
+  String path = "/api/v1/rt_drills/" + String(constrain(rtDrillIdx_, 0, NUM_RT_DRILLS - 1)) +
+                "/grade?freq=" + freqId;
+  JsonDocument doc;
+  bool ok = bridge_.postJson(cfg_, path, "{}", doc);
+  input_.setPttLed(PttLedState::READY_DIM_GREEN);
+  if (!ok) {
+    audio_.playChime(ChimeKind::INCORRECT);
+    display_.drawToast("Grade unavailable - check Wi-Fi");
+    return;
+  }
+
+  String replyId = doc["reply_id"] | "";
+  if (replyId.isEmpty()) {
+    audio_.playChime(ChimeKind::INCORRECT);
+    display_.drawToast("Grade unavailable");
+    return;
+  }
+
+  audio_.playChime(ChimeKind::COMPLETE);
+  pttReplyId_ = replyId;
+  pttAudioId_ = doc["audio_id"] | "";
+  pttPage_ = 0;
+  pttTotalPages_ = max(1, static_cast<int>(doc["pages"] | 1));
+  pttIsRt_ = true;
+  pttDrillComplete_ = true;
   screen_ = AppScreen::PTT_REPLY;
   renderCurrentScreen(false);
 
@@ -1303,8 +1405,9 @@ bool TabletApp::fetchAndDrawBridgeScreen(const String& screenId, const String& e
     if (res.ok && res.data) {
       totalPages_ = max(1, res.totalPages);
       currentFrameIsLandscape_ = (res.orientation == "landscape");
-      DebugLog::logf("[UI] GET screen/%s (%s, %s) OK in %lu ms",
+      DebugLog::logf("[UI] GET screen/%s (%s, %s, %s) OK in %lu ms",
                      screenId.c_str(), res.orientation.c_str(), res.is4Gray ? "4gray" : "1bit",
+                     bridge_.isUsingLan() ? "LAN" : "HTTPS",
                      static_cast<unsigned long>(millis() - t0));
       display_.drawPackedFrame(res.data, res.len, res.is4Gray, forceFull);
       return true;
@@ -1464,10 +1567,25 @@ void TabletApp::renderCurrentScreen(bool forceFull) {
     case AppScreen::WEAK_SPOTS:
       fetchAndDrawBridgeScreen("weak_spots", commonQuery(), "weak_spots.epd", false, forceFull);
       break;
+    case AppScreen::PROGRESS: {
+      String q = commonQuery() + "&page=" + String(page_);
+      if (progressForceRefresh_) {
+        q += "&force_refresh=true";
+        progressForceRefresh_ = false;
+      }
+      if (!fetchAndDrawBridgeScreen("progress", q, "", false, forceFull)) {
+        display_.drawStatusCard("MY PROGRESS (OFFLINE)",
+                                "Connect to Wi-Fi to view your 37-day",
+                                "syllabus grid, quiz scores & weak spots.",
+                                "S4 / HOME: Main Menu");
+      }
+      break;
+    }
+
     case AppScreen::SETTINGS: {
       String q = commonQuery() +
                  "&wifi_ssid=" + urlEncode(wifi_.connectedSsid()) +
-                 "&bridge_url=" + urlEncode(cfg_.bridgeUrl) +
+                 "&bridge_url=" + urlEncode(bridge_.activeBaseUrl(cfg_)) +
                  "&msfs_url=" + urlEncode(cfg_.msfsUrl);
       if (!fetchAndDrawBridgeScreen("settings", q, "", false, forceFull)) {
         display_.drawStatusCard("SETTINGS (OFFLINE)",
@@ -1804,6 +1922,7 @@ const char* TabletApp::screenName(AppScreen s) {
     case AppScreen::CABRI_LIMITS: return "CABRI_LIMITS";
     case AppScreen::CABRI_FLOWS: return "CABRI_FLOWS";
     case AppScreen::WEAK_SPOTS: return "WEAK_SPOTS";
+    case AppScreen::PROGRESS: return "PROGRESS";
     case AppScreen::SETTINGS: return "SETTINGS";
     case AppScreen::PTT_REPLY: return "PTT_REPLY";
     case AppScreen::PORTAL: return "PORTAL";
@@ -1860,6 +1979,8 @@ void TabletApp::startDebugServer() {
 }
 
 void TabletApp::enterSetupPortal() {
+  bridge_.resetConnection();
+  liveRadio_.disconnect();
   debugServer_.stop();
   screen_ = AppScreen::PORTAL;
   input_.setPttLed(PttLedState::THINKING_CYAN);
@@ -1878,6 +1999,7 @@ void TabletApp::exitSetupPortal() {
   if (online_) {
     DebugLog::logf("[NET] Reconnected: %s (%s, RSSI %d dBm)",
                    wifi_.connectedSsid().c_str(), wifi_.localIp().c_str(), WiFi.RSSI());
+    bridge_.probeFastEndpoint(cfg_);
     startDebugServer();
     bridge_.flushOfflineQueue(cfg_);
   }
@@ -1921,6 +2043,7 @@ void TabletApp::armBirthdayGiftAndSleep() {
   audio_.shutdown();
   display_.powerOffAndHibernate();
   input_.prepareForDeepSleep();
+  bridge_.resetConnection();
   liveRadio_.disconnect();
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
@@ -1945,6 +2068,7 @@ void TabletApp::enterDeepSleep(const String& reason) {
   audio_.shutdown();
   display_.powerOffAndHibernate();
   input_.prepareForDeepSleep();
+  bridge_.resetConnection();
   liveRadio_.disconnect();
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
@@ -1963,13 +2087,14 @@ void TabletApp::drawOfflineHome() {
   d.setRotation(0);
   d.setFullWindow();
   d.firstPage();
-  const char* items[6] = {
+  const char* items[7] = {
       "1. Lesson (Offline Cache)",
       "2. Quiz (Offline Cache)",
       "3. Communications Trainer",
       "4. Simulator Practice (LAN)",
       "5. Kneepad Mode (Offline Ready)",
-      "6. Settings & Wi-Fi / Volume",
+      "6. My Progress (Wi-Fi)",
+      "7. Settings & Wi-Fi / Volume",
   };
   do {
     d.fillScreen(GxEPD_WHITE);
@@ -1982,18 +2107,18 @@ void TabletApp::drawOfflineHome() {
     d.setCursor(540, 32);
     d.printf("Batt %d%% | Vol %d%%", input_.readBatteryPercent(), cfg_.volumePct);
 
-    for (int i = 0; i < 6; ++i) {
-      int y = 68 + i * 64;
+    for (int i = 0; i < 7; ++i) {
+      int y = 62 + i * 56;
       bool sel = (i == homeCursor_);
       if (sel) {
-        d.fillRoundRect(20, y, 646, 54, 6, GxEPD_BLACK);
+        d.fillRoundRect(20, y, 646, 48, 6, GxEPD_BLACK);
         d.setTextColor(GxEPD_WHITE);
       } else {
-        d.drawRoundRect(20, y, 646, 54, 6, GxEPD_BLACK);
+        d.drawRoundRect(20, y, 646, 48, 6, GxEPD_BLACK);
         d.setTextColor(GxEPD_BLACK);
       }
       d.setFont(&FreeSansBold12pt7b);
-      d.setCursor(38, y + 34);
+      d.setCursor(38, y + 31);
       d.print(items[i]);
     }
     drawLandscapeSoftkeys(d, "Lesson", "Quiz", "Sim Prac", "Kneepad");

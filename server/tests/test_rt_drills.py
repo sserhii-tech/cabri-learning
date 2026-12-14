@@ -162,3 +162,65 @@ async def test_gemini_ptt_rt_drill_injects_scenario_context():
         assert "10. MAYDAY: ENGINE FAILURE" in prompt_text
         assert "PH-HCC" in prompt_text
         assert "MAYDAY, MAYDAY, MAYDAY" in prompt_text
+
+
+def test_rt_drill_grade_endpoint_and_progress_viewer_screens(tmp_path: Path):
+    settings = Settings(
+        _env_file=None,
+        device_token="rt-grade-secret",
+        gemini_api_key="",
+        github_token="",
+        data_dir=tmp_path,
+        allow_mock_ai=True,
+    )
+    app = create_app(settings)
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer rt-grade-secret"}
+
+    # Record a voice turn then press Grade via POST /api/v1/rt_drills/{stage_idx}/grade
+    ptt = client.post(
+        "/api/v1/voice/ptt?mode=rt_drill&drill_id=downwind_report&freq=twr",
+        content=b"RIFF0000WAVE",
+        headers=headers,
+    )
+    assert ptt.status_code == 200
+
+    grade = client.post("/api/v1/rt_drills/3/grade?freq=twr", headers=headers)
+    assert grade.status_code == 200
+    g_data = grade.json()
+    assert g_data["drill_complete"] is True
+    assert g_data["drill_id"] == "downwind_report"
+    assert "RT GRADE" in g_data["summary"]
+
+    # Grade screen renders as 48,000-byte 1-bit E-Ink frame with playable audio
+    g_scr = client.get(
+        f"/api/v1/screen/ptt?reply_id={g_data['reply_id']}&orientation=portrait",
+        headers=headers,
+    )
+    assert g_scr.status_code == 200
+    assert len(g_scr.content) == 48000
+    assert g_scr.headers["X-Audio-Id"] == g_data["audio_id"]
+
+    # Progress Viewer JSON + 2-page E-Ink screen (portrait & landscape)
+    prog_json = client.get("/api/v1/progress", headers=headers)
+    assert prog_json.status_code == 200
+    pj = prog_json.json()
+    assert pj["total_days"] == 37
+    assert "progress" in pj
+
+    for orient in ("portrait", "landscape"):
+        for page in (0, 1):
+            p_scr = client.get(
+                f"/api/v1/screen/progress?orientation={orient}&page={page}",
+                headers=headers,
+            )
+            assert p_scr.status_code == 200
+            assert len(p_scr.content) == 48000
+            assert p_scr.headers["X-Pixel-Format"] == "1bit"
+            assert p_scr.headers["X-Orientation"] == orient
+            assert p_scr.headers["X-Total-Pages"] == "2"
+
+    # Home screen now supports 7 categories (cursor=0..6)
+    h6 = client.get("/api/v1/screen/home?orientation=portrait&cursor=6", headers=headers)
+    assert h6.status_code == 200 and len(h6.content) == 48000
+
