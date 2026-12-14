@@ -48,6 +48,7 @@ from app.prefetch_store import StaticAudioCache, compute_context_signature
 from app.profiles import ProfileStore
 from app.renderer import EinkRenderer
 from app.rt_drills import get_rt_drill, list_rt_drills
+from app.rt_progress import RtProgressStore, parse_rt_grade_result
 from app.upstream_sync import UpstreamSyncService
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -183,6 +184,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def _missions_for(prof: ProfileConfig) -> MissionStore:
         return MissionStore(profile_store.profile_dir(prof.id))
 
+    def _rt_progress_for(prof: ProfileConfig) -> RtProgressStore:
+        return RtProgressStore(profile_store.profile_dir(prof.id))
+
     def _resolve_mission_rwy(
         wx,
         rwy_override: str = "auto",
@@ -259,6 +263,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         flight_store = _msfs_for(prof)
         latest_flight = flight_store.get_latest()
         mstate = _missions_for(prof).load()
+        rt_sum = _rt_progress_for(prof).summary()
         active_mission_id = (
             mstate.armed_mission_id
             if mstate.armed_mission_id and mstate.armed_mission_id in MISSION_IDS
@@ -275,6 +280,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "msfs_flight_count": flight_store.count(),
             "latest_msfs_score": latest_flight.overall_score if latest_flight else None,
             "active_mission_id": active_mission_id,
+            "rt_passed_count": rt_sum["passed_count"],
+            "rt_practiced_count": rt_sum["practiced_count"],
+            "rt_total_stages": rt_sum["total_stages"],
             "prefetch": {
                 "enabled": cfg.prefetch_enabled,
                 "fast_model": gemini.fast_model,
@@ -762,12 +770,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/api/v1/rt_drills", dependencies=[Depends(require_token)])
-    async def get_rt_drills():
+    async def get_rt_drills(prof: ProfileConfig = Depends(resolve_profile)):
         wx = await weather_svc.get_weather()
         drills = list_rt_drills(wx)
+        rt_store = _rt_progress_for(prof)
+        rt_state = rt_store.load()
         return {
             "active_rwy": wx.active_rwy,
             "qnh_hpa": wx.qnh_hpa,
+            "rt_progress": rt_store.summary(),
             "drills": [
                 {
                     "id": d.id,
@@ -779,6 +790,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "task": d.task,
                     "checklist": list(d.checklist),
                     "example_call": d.example_call,
+                    "progress": rt_state.stages[d.id].model_dump() if d.id in rt_state.stages else None,
                 }
                 for d in drills
             ],
@@ -809,6 +821,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         grade_text, pages = await gemini.grade_rt_drill(stage, wx, turns)
         state["rt_turns"].pop(rt_key, None)
 
+        recorded = None
+        if turns:
+            verdict, score = parse_rt_grade_result(grade_text)
+            recorded = _rt_progress_for(prof).record_result(stage.id, stage.stage_num, verdict, score)
+
         reply_id = uuid.uuid4().hex[:10]
         audio_id = uuid.uuid4().hex[:10]
         _start_tts_background(audio_id, grade_text)
@@ -825,6 +842,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "audio_id": audio_id,
             "drill_id": stage.id,
             "drill_complete": True,
+            "verdict": recorded.verdict if recorded else None,
+            "score": recorded.last_score if recorded else None,
             "summary": grade_text[:180],
         }
 
@@ -839,12 +858,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         passed_missions = len(
             {ev.mission_id for ev in mstate.evaluations.values() if ev.verdict == "PASS"}
         )
+        rt_sum = _rt_progress_for(prof).summary()
         scores = [s.overall_score for s in summaries]
         return {
             "profile_id": prof.id,
             "progress": progress.model_dump(),
             "completed_count": len(progress.completed_days),
             "total_days": 37,
+            "rt_progress": rt_sum,
             "msfs_flight_count": len(summaries),
             "latest_msfs_score": scores[0] if scores else None,
             "best_msfs_score": max(scores) if scores else None,
@@ -925,9 +946,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         wx = await weather_svc.get_weather()
 
         if screen_id == "home":
+            rt_sum = _rt_progress_for(prof).summary()
             return (
                 renderer.render_home(
-                    progress, wx, orientation, online=online, battery_pct=battery, profile_label=prof.id, cursor=cursor
+                    progress,
+                    wx,
+                    orientation,
+                    online=online,
+                    battery_pct=battery,
+                    profile_label=prof.id,
+                    cursor=cursor,
+                    rt_passed_count=rt_sum["passed_count"],
                 ),
                 orientation,
                 "1bit",
@@ -935,7 +964,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "",
             )
         if screen_id == "comms":
-            return renderer.render_comms_hub(wx, orientation=orientation, cursor=cursor), orientation, "1bit", 1, ""
+            rt_sum = _rt_progress_for(prof).summary()
+            return (
+                renderer.render_comms_hub(
+                    wx,
+                    orientation=orientation,
+                    cursor=cursor,
+                    rt_passed_count=rt_sum["passed_count"],
+                ),
+                orientation,
+                "1bit",
+                1,
+                "",
+            )
         if screen_id == "sim_practice":
             summaries = _msfs_for(prof).list_summaries(limit=50)
             mstate = _missions_for(prof).load()
@@ -1041,8 +1082,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if screen_id == "rt_drill":
             drills = list_rt_drills(wx)
             idx = max(0, min(page, len(drills) - 1))
+            rt_stage_prog = _rt_progress_for(prof).load().stages.get(drills[idx].id)
             return (
-                renderer.render_rt_drill(drills[idx], idx, len(drills), orientation=orientation, cursor=cursor),
+                renderer.render_rt_drill(
+                    drills[idx],
+                    idx,
+                    len(drills),
+                    orientation=orientation,
+                    cursor=cursor,
+                    stage_progress=rt_stage_prog,
+                ),
                 orientation,
                 "1bit",
                 len(drills),
@@ -1065,6 +1114,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             passed_missions = len(
                 {ev.mission_id for ev in mstate.evaluations.values() if ev.verdict == "PASS"}
             )
+            rt_state = _rt_progress_for(prof).load()
+            rt_drills = list_rt_drills(wx)
             return (
                 renderer.render_progress(
                     progress,
@@ -1076,6 +1127,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     best_msfs_score=(max(scores) if scores else None),
                     passed_missions=passed_missions,
                     sync_label=("GitHub" if prof.sync_github else "Local"),
+                    rt_state=rt_state,
+                    rt_drills=rt_drills,
                 ),
                 orientation,
                 "1bit",

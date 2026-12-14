@@ -172,6 +172,9 @@ def test_rt_drill_grade_endpoint_and_progress_viewer_screens(tmp_path: Path):
     headers = {"Authorization": "Bearer rt-grade-secret"}
 
     # Record a voice turn then press Grade via POST /api/v1/rt_drills/{stage_idx}/grade
+    before_p0 = client.get("/api/v1/screen/progress?orientation=portrait&page=0", headers=headers).content
+    before_p1 = client.get("/api/v1/screen/progress?orientation=portrait&page=1", headers=headers).content
+
     ptt = client.post(
         "/api/v1/voice/ptt?mode=rt_drill&drill_id=downwind_report&freq=twr",
         content=b"RIFF0000WAVE",
@@ -184,6 +187,8 @@ def test_rt_drill_grade_endpoint_and_progress_viewer_screens(tmp_path: Path):
     g_data = grade.json()
     assert g_data["drill_complete"] is True
     assert g_data["drill_id"] == "downwind_report"
+    assert g_data["verdict"] == "PASS"
+    assert g_data["score"] == 9
     assert "RT GRADE" in g_data["summary"]
 
     # Grade screen renders as 48,000-byte 1-bit E-Ink frame with playable audio
@@ -195,12 +200,17 @@ def test_rt_drill_grade_endpoint_and_progress_viewer_screens(tmp_path: Path):
     assert len(g_scr.content) == 48000
     assert g_scr.headers["X-Audio-Id"] == g_data["audio_id"]
 
-    # Progress Viewer JSON + 2-page E-Ink screen (portrait & landscape)
+    # Progress Viewer JSON includes persisted RT drill progress & isolates per profile
     prog_json = client.get("/api/v1/progress", headers=headers)
     assert prog_json.status_code == 200
     pj = prog_json.json()
     assert pj["total_days"] == 37
-    assert "progress" in pj
+    assert pj["rt_progress"]["passed_count"] == 1
+    assert pj["rt_progress"]["practiced_count"] == 1
+    assert pj["rt_progress"]["stages"]["downwind_report"]["best_score"] == 9
+
+    sandbox_prog = client.get("/api/v1/progress", headers={**headers, "X-Profile-Id": "sandbox"}).json()
+    assert sandbox_prog["rt_progress"]["passed_count"] == 0
 
     for orient in ("portrait", "landscape"):
         for page in (0, 1):
@@ -214,7 +224,35 @@ def test_rt_drill_grade_endpoint_and_progress_viewer_screens(tmp_path: Path):
             assert p_scr.headers["X-Orientation"] == orient
             assert p_scr.headers["X-Total-Pages"] == "2"
 
+    # Rendered progress pages visually reflect the newly passed RT stage
+    after_p0 = client.get("/api/v1/screen/progress?orientation=portrait&page=0", headers=headers).content
+    after_p1 = client.get("/api/v1/screen/progress?orientation=portrait&page=1", headers=headers).content
+    assert after_p0 != before_p0
+    assert after_p1 != before_p1
+
     # Home screen now supports 7 categories (cursor=0..6)
     h6 = client.get("/api/v1/screen/home?orientation=portrait&cursor=6", headers=headers)
     assert h6.status_code == 200 and len(h6.content) == 48000
+
+
+def test_rt_progress_store_parsing_persistence_and_corrupt_recovery(tmp_path: Path):
+    from app.rt_progress import RtProgressStore, parse_rt_grade_result
+
+    assert parse_rt_grade_result("## RT GRADE: PASS (9/10)") == ("PASS", 9)
+    assert parse_rt_grade_result("## RT GRADE: PRACTICE (5/10)") == ("PRACTICE", 5)
+    assert parse_rt_grade_result("Readback correct, PH-HCC. Drill complete!") == ("PASS", None)
+
+    store = RtProgressStore(tmp_path / "alice")
+    r1 = store.record_result("downwind_report", 3, "PRACTICE", 6)
+    assert not r1.passed and r1.attempts == 1 and r1.best_score == 6
+    r2 = store.record_result("downwind_report", 3, "PASS", 9)
+    assert r2.passed and r2.attempts == 2 and r2.best_score == 9
+    # Later lower retry preserves passed=True and best_score=9
+    r3 = store.record_result("downwind_report", 3, "PRACTICE", 7)
+    assert r3.passed and r3.attempts == 3 and r3.best_score == 9
+    assert store.summary()["passed_count"] == 1
+
+    # Corrupt file recovers cleanly without crashing
+    store.path.write_text("{corrupt json", encoding="utf-8")
+    assert store.summary()["passed_count"] == 0
 
