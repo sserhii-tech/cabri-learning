@@ -276,6 +276,12 @@ class GeminiCoachService:
             "Lelystad Airport (EHLE) training a PPL(H) student flying Guimbal Cabri G2 PH-HCC "
             "(Papa Hotel Hotel Charlie Charlie). EHLE keeps helicopter circuits on the south side "
             "(RWY 05 Left-Hand, RWY 23 Right-Hand, 500 ft AMSL). "
+            "STRICT CALLSIGN & PHONETIC RULES: The aircraft callsign is ALWAYS PH-HCC "
+            "(spoken 'Papa Hotel Hotel Charlie Charlie', exact letters P-H-H-C-C). "
+            "NEVER omit, shorten, or alter the callsign, ATIS letter, runway, or QNH. "
+            "ALWAYS use the ICAO phonetic alphabet for callsigns, ATIS letters, taxiways, and reporting points "
+            "(e.g., 'Papa Hotel Hotel Charlie Charlie', 'Information Alpha', 'Echo', 'Sierra') whenever necessary, "
+            "and check that the student never omits or alters them. "
             "Keep your entire reply crisp and under 90 words total so it reads fast on an e-ink "
             "kneeboard and synthesizes quickly to speech."
         )
@@ -627,11 +633,12 @@ class GeminiCoachService:
 
     @staticmethod
     def _clean_tts_text(text: str) -> str:
-        """Strip markdown tokens so pure TTS models read only the spoken script verbatim."""
+        """Strip markdown tokens and expand PH-HCC to ICAO phonetics so TTS speaks cleanly."""
         cleaned = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
         cleaned = re.sub(r"(?m)^\s*#{1,6}\s*", "", cleaned)
         cleaned = re.sub(r"(?m)^\s*[-*•]\s+", "", cleaned)
         cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "")
+        cleaned = re.sub(r"\bPH-HCC\b", "Papa Hotel Hotel Charlie Charlie", cleaned)
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
         return cleaned[:900]
 

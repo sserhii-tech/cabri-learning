@@ -45,6 +45,23 @@ def build_live_system_instruction(
         f"visibility {weather.visibility_str}, clouds {weather.clouds_str}."
     )
 
+    rwy_spoken = "Zero Five" if weather.active_rwy == "05" else "Two Three"
+    phonetic_rule = (
+        "STRICT CALLSIGN & ICAO PHONETIC RULES (NON-NEGOTIABLE): "
+        "1) The student's callsign is ALWAYS PH-HCC — spoken strictly in ICAO phonetics as "
+        "'Papa Hotel Hotel Charlie Charlie' (exact letters P-H-H-C-C). NEVER change, swap, shorten, "
+        "or omit the callsign in ANY transmission. "
+        f"2) NEVER change or omit the live ATIS letter (Information {weather.atis_phonetic}), "
+        f"active runway (Runway {rwy_spoken}), or QNH ({weather.qnh_hpa}). "
+        "3) ALWAYS use the standard ICAO phonetic alphabet for callsigns, ATIS letters, taxiways, and "
+        "reporting points (e.g., 'Papa Hotel Hotel Charlie Charlie', 'Information "
+        f"{weather.atis_phonetic}', 'Echo', 'Sierra') — NEVER read PH-HCC as raw letters 'P-H-H-C-C'. "
+        "Read runways, frequencies, headings, squawks, and QNH digit-by-digit in ICAO phraseology "
+        "(e.g., 'Runway " + rwy_spoken + "', 'QNH " + " ".join(str(weather.qnh_hpa)) + "'). "
+        "4) If the student omits, changes, or fails to use ICAO phonetics for their callsign, "
+        f"ATIS Information {weather.atis_phonetic}, runway, or QNH, correct them in-character and note it in feedback."
+    )
+
     if mode == "rt_drill" and rt_drill is not None:
         checklist_txt = "; ".join(rt_drill.checklist)
         active_freq = tuned_freq or get_ehle_frequency(rt_drill.default_freq_id)
@@ -64,6 +81,7 @@ def build_live_system_instruction(
             "ALWAYS speak in clear English aviation phraseology (never switch languages even if audio is faint). "
             "You are running a live two-way radio telephony training drill for a PPL(H) student flying "
             f"Guimbal Cabri G2 PH-HCC (Papa Hotel Hotel Charlie Charlie) at Lelystad Airport (EHLE). {wx_line}\n"
+            f"{phonetic_rule}\n"
             f"{freq_rule}\n"
             f"Active Drill Stage {rt_drill.stage_num}: {rt_drill.title} ({rt_drill.level_badge}) "
             f"on {rt_drill.frequency_label}.\n"
@@ -76,10 +94,11 @@ def build_live_system_instruction(
             f"2. ATIS CHECK: Current valid EHLE ATIS is Information {weather.atis_phonetic} ({weather.atis_letter}). "
             "Whenever the student reports ATIS (or on startup / inbound initial contact), VERIFY they said "
             f"Information {weather.atis_phonetic}. If they give the wrong letter or omit it, politely correct them "
-            f"in-character ('Confirm Information {weather.atis_phonetic}, QNH {weather.qnh_hpa}') and note it in feedback!\n"
-            "3. Turn 1: Respond naturally in-character as the tuned ATC station with ONE concise EASA/Dutch transmission.\n"
+            f"in-character ('Papa Hotel Hotel Charlie Charlie, confirm Information {weather.atis_phonetic}, QNH {weather.qnh_hpa}') and note it in feedback!\n"
+            "3. Turn 1: Respond naturally in-character as the tuned ATC station with ONE concise EASA/Dutch transmission, "
+            "always addressing the aircraft as 'Papa Hotel Hotel Charlie Charlie'.\n"
             "4. Once the student completes the required readback or task (typically 1-2 exchanges, or whenever you receive a [DRILL WRAP-UP] note), "
-            "briefly acknowledge in-character ('Readback correct, PH-HCC'), then IMMEDIATELY stop ATC roleplay, switch to Flight Instructor mode, "
+            "briefly acknowledge in-character ('Papa Hotel Hotel Charlie Charlie, readback correct'), then IMMEDIATELY stop ATC roleplay, switch to Flight Instructor mode, "
             "give concise spoken feedback (1 thing they nailed + 1 specific phraseology tip), and finish by saying 'Drill complete!'.\n"
             "Keep every turn crisp and under 12 seconds spoken."
         )
@@ -89,7 +108,8 @@ def build_live_system_instruction(
         station_txt = f"{active_freq.station} ({active_freq.mhz} MHz)" if active_freq else "Lelystad Tower (135.180 MHz)"
         return (
             f"ALWAYS speak in clear English aviation phraseology. You are {station_txt} "
-            f"and an encouraging helicopter flight instructor training Cabri G2 PH-HCC. {wx_line} "
+            f"and an encouraging helicopter flight instructor training Cabri G2 PH-HCC (Papa Hotel Hotel Charlie Charlie). {wx_line}\n"
+            f"{phonetic_rule}\n"
             "Respond first as ATC on the tuned frequency with a crisp EASA/Dutch readback, then add one short encouraging phraseology tip."
         )
 

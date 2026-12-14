@@ -310,11 +310,14 @@ async def test_tts_sends_clean_verbatim_text_without_meta_prompt():
             allow_mock=False,
             client=client,
         )
-        await svc.synthesize_pcm16("## Coach Debrief\n- **Cleared** for takeoff runway 23.")
+        await svc.synthesize_pcm16("## Coach Debrief\n- **Cleared** for takeoff runway 23, PH-HCC.")
 
     assert len(captured_texts) == 1
     assert "read aloud" not in captured_texts[0].lower()
     assert "atc controller" not in captured_texts[0].lower()
-    assert captured_texts[0] == "Coach Debrief Cleared for takeoff runway 23."
+    assert (
+        captured_texts[0]
+        == "Coach Debrief Cleared for takeoff runway 23, Papa Hotel Hotel Charlie Charlie."
+    )
 
 

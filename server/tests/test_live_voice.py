@@ -220,7 +220,11 @@ def test_live_voice_ws_relays_gemini_live_bidi_protocol_and_resamples_24k_to_16k
     # Check exact Gemini Live setup & turn messages
     assert sent_to_gemini[0]["setup"]["model"] == "models/gemini-3.8-live"
     assert sent_to_gemini[0]["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["disabled"] is True
-    assert "PAN-PAN" in sent_to_gemini[0]["setup"]["systemInstruction"]["parts"][0]["text"]
+    sys_inst = sent_to_gemini[0]["setup"]["systemInstruction"]["parts"][0]["text"]
+    assert "PAN-PAN" in sys_inst
+    assert "Papa Hotel Hotel Charlie Charlie" in sys_inst
+    assert "ICAO phonetic" in sys_inst
+    assert "NEVER change, swap, shorten, or omit the callsign" in sys_inst
     assert "activityStart" in sent_to_gemini[1]["realtimeInput"]
     assert sent_to_gemini[2]["realtimeInput"]["audio"]["mimeType"] == "audio/pcm;rate=16000"
     assert "activityEnd" in sent_to_gemini[3]["realtimeInput"]
