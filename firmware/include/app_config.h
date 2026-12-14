@@ -11,6 +11,7 @@ struct SavedWifiNet {
 
 struct TabletConfig {
   String bridgeUrl = "https://cabri.oliebol.synology.me";
+  String bridgeLanUrl = "";      // Optional home-LAN HTTP URL (e.g. http://192.168.178.10:8742)
   String deviceToken = "";
   String profileId = "alice";
   String msfsUrl = "";           // e.g. http://192.168.1.100:8765 (msfs-companion --lan)
@@ -31,6 +32,7 @@ class ConfigStore {
     if (!prefs.begin("cabri_cfg", true)) return;
 
     cfg.bridgeUrl    = prefs.getString("bridge_url", cfg.bridgeUrl);
+    cfg.bridgeLanUrl = prefs.getString("bridge_lan", "");
     cfg.deviceToken  = prefs.getString("dev_token", "");
     cfg.profileId    = prefs.getString("profile_id", "alice");
     cfg.msfsUrl      = prefs.getString("msfs_url", "");
@@ -59,6 +61,7 @@ class ConfigStore {
     if (!prefs.begin("cabri_cfg", false)) return;
 
     prefs.putString("bridge_url", cfg.bridgeUrl);
+    prefs.putString("bridge_lan", cfg.bridgeLanUrl);
     prefs.putString("dev_token", cfg.deviceToken);
     prefs.putString("profile_id", cfg.profileId);
     prefs.putString("msfs_url", cfg.msfsUrl);

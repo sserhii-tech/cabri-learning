@@ -1,25 +1,11 @@
 #include "bridge_client.h"
 
-#include <HTTPClient.h>
 #include <LittleFS.h>
-#include <WiFiClient.h>
-#include <WiFiClientSecure.h>
 
 #include "hw/display_driver.h"
+#include "net/debug_server.h"
 
 namespace {
-bool beginHttpForUrl(HTTPClient& http, WiFiClient& plainClient, WiFiClientSecure& tlsClient,
-                     const String& url, uint16_t timeoutMs = 15000) {
-  http.setTimeout(timeoutMs);
-  if (url.startsWith("https://")) {
-    tlsClient.setInsecure();
-    tlsClient.setTimeout(timeoutMs);
-    return http.begin(tlsClient, url);
-  }
-  plainClient.setTimeout(timeoutMs);
-  return http.begin(plainClient, url);
-}
-
 void attachBridgeHeaders(HTTPClient& http, const TabletConfig& cfg) {
   if (!cfg.deviceToken.isEmpty()) {
     http.addHeader("Authorization", "Bearer " + cfg.deviceToken);
@@ -34,6 +20,8 @@ bool BridgeClient::begin() {
   if (frameBuf_ == nullptr) {
     frameBuf_ = static_cast<uint8_t*>(ps_malloc(DisplayDriver::FRAME_4GRAY_BYTES));
   }
+  tlsClient_.setInsecure();
+  http_.setReuse(true);
   fsReady_ = LittleFS.begin(true);
   if (fsReady_) {
     LittleFS.mkdir("/offline");
@@ -42,179 +30,271 @@ bool BridgeClient::begin() {
   return frameBuf_ != nullptr;
 }
 
+void BridgeClient::resetConnection() {
+  http_.setReuse(false);
+  http_.end();
+  plainClient_.stop();
+  tlsClient_.stop();
+}
+
+String BridgeClient::activeBaseUrl(const TabletConfig& cfg) const {
+  if (!activeBaseUrl_.isEmpty()) return activeBaseUrl_;
+  return cfg.bridgeUrl;
+}
+
+void BridgeClient::probeFastEndpoint(const TabletConfig& cfg) {
+  resetConnection();
+  activeBaseUrl_ = cfg.bridgeUrl;
+  usingLan_ = false;
+  String lan = cfg.bridgeLanUrl;
+  lan.trim();
+  while (lan.endsWith("/")) lan.remove(lan.length() - 1);
+  if (lan.isEmpty()) return;
+
+  WiFiClient probeClient;
+  HTTPClient probeHttp;
+  probeClient.setTimeout(1);
+  probeHttp.setConnectTimeout(600);
+  probeHttp.setTimeout(600);
+  probeHttp.setReuse(false);
+  uint32_t t0 = millis();
+  if (probeHttp.begin(probeClient, lan + "/")) {
+    int code = probeHttp.GET();
+    probeHttp.end();
+    if (code == 200) {
+      activeBaseUrl_ = lan;
+      usingLan_ = true;
+      DebugLog::logf("[NET] Fast LAN bridge active (%s, %lu ms)",
+                     activeBaseUrl_.c_str(), static_cast<unsigned long>(millis() - t0));
+      return;
+    }
+  }
+  DebugLog::logf("[NET] LAN bridge unreachable (%s); using remote HTTPS", lan.c_str());
+}
+
+bool BridgeClient::openRequest(const TabletConfig& cfg, const String& path, uint16_t timeoutMs,
+                               bool collectEpdHeaders) {
+  String base = activeBaseUrl(cfg);
+  if (base.isEmpty()) return false;
+  String url = base + path;
+
+  http_.setReuse(true);
+  http_.setTimeout(timeoutMs);
+  if (collectEpdHeaders) {
+    const char* hdrKeys[] = {"X-Pixel-Format", "X-Orientation", "X-Total-Pages", "X-Audio-Id"};
+    http_.collectHeaders(hdrKeys, 4);
+  }
+
+  uint32_t sockTimeoutSec = max<uint32_t>(1, (static_cast<uint32_t>(timeoutMs) + 999) / 1000);
+  bool ok = false;
+  if (url.startsWith("https://")) {
+    tlsClient_.setInsecure();
+    tlsClient_.setTimeout(sockTimeoutSec);
+    ok = http_.begin(tlsClient_, url);
+  } else {
+    plainClient_.setTimeout(sockTimeoutSec);
+    ok = http_.begin(plainClient_, url);
+  }
+  if (!ok) return false;
+  attachBridgeHeaders(http_, cfg);
+  return true;
+}
+
+bool BridgeClient::handleTransportFailure(const TabletConfig& cfg, int code) {
+  resetConnection();
+  if (code > 0) return false; // Genuine HTTP error response (e.g. 401/404/500), not stale socket
+  if (usingLan_ && !cfg.bridgeUrl.isEmpty()) {
+    DebugLog::logf("[NET] LAN bridge dropped (code %d) -> falling back to remote HTTPS", code);
+    usingLan_ = false;
+    activeBaseUrl_ = cfg.bridgeUrl;
+  }
+  return true; // Caller should retry once on a fresh socket
+}
+
 ScreenFrameResult BridgeClient::fetchScreen(const TabletConfig& cfg, const String& screenId,
                                             const String& queryParams) {
   ScreenFrameResult res;
-  if (frameBuf_ == nullptr || cfg.bridgeUrl.isEmpty()) return res;
+  if (frameBuf_ == nullptr || activeBaseUrl(cfg).isEmpty()) return res;
 
-  String url = cfg.bridgeUrl + "/api/v1/screen/" + screenId;
+  String path = "/api/v1/screen/" + screenId;
   if (!queryParams.isEmpty()) {
-    url += (queryParams.startsWith("?") ? queryParams : ("?" + queryParams));
+    path += (queryParams.startsWith("?") ? queryParams : ("?" + queryParams));
   }
 
-  WiFiClient plain;
-  WiFiClientSecure tls;
-  HTTPClient http;
-  http.setTimeout(15000);
-  const char* hdrKeys[] = {"X-Pixel-Format", "X-Orientation", "X-Total-Pages", "X-Audio-Id"};
-  http.collectHeaders(hdrKeys, 4);
-
-  if (!beginHttpForUrl(http, plain, tls, url)) return res;
-  attachBridgeHeaders(http, cfg);
-
-  int code = http.GET();
-  res.httpCode = code;
-  if (code != 200) {
-    http.end();
-    return res;
-  }
-
-  String fmt = http.header("X-Pixel-Format");
-  res.is4Gray = (fmt == "4gray");
-  res.orientation = http.header("X-Orientation");
-  if (res.orientation.isEmpty()) res.orientation = cfg.orientation;
-  int tp = http.header("X-Total-Pages").toInt();
-  res.totalPages = tp > 0 ? tp : 1;
-  res.audioId = http.header("X-Audio-Id");
-
-  size_t expected = res.is4Gray ? DisplayDriver::FRAME_4GRAY_BYTES : DisplayDriver::FRAME_1BIT_BYTES;
-  WiFiClient* stream = http.getStreamPtr();
-  size_t got = 0;
-  uint32_t lastByteMs = millis();
-  while (got < expected && (millis() - lastByteMs < 8000)) {
-    size_t avail = stream->available();
-    if (avail > 0) {
-      size_t toRead = min(avail, expected - got);
-      int n = stream->readBytes(frameBuf_ + got, toRead);
-      if (n > 0) {
-        got += static_cast<size_t>(n);
-        lastByteMs = millis();
-      }
-    } else if (!http.connected()) {
-      break;
-    } else {
-      delay(2);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (!openRequest(cfg, path, 15000, true)) {
+      if (attempt == 0 && handleTransportFailure(cfg, -1)) continue;
+      return res;
     }
-  }
-  http.end();
+    int code = http_.GET();
+    res.httpCode = code;
+    if (code != 200) {
+      if (attempt == 0 && handleTransportFailure(cfg, code)) continue;
+      resetConnection();
+      return res;
+    }
 
-  if (got == expected) {
-    res.ok = true;
-    res.data = frameBuf_;
-    res.len = got;
+    String fmt = http_.header("X-Pixel-Format");
+    res.is4Gray = (fmt == "4gray");
+    res.orientation = http_.header("X-Orientation");
+    if (res.orientation.isEmpty()) res.orientation = cfg.orientation;
+    int tp = http_.header("X-Total-Pages").toInt();
+    res.totalPages = tp > 0 ? tp : 1;
+    res.audioId = http_.header("X-Audio-Id");
+
+    size_t expected = res.is4Gray ? DisplayDriver::FRAME_4GRAY_BYTES : DisplayDriver::FRAME_1BIT_BYTES;
+    WiFiClient* stream = http_.getStreamPtr();
+    size_t got = 0;
+    uint32_t lastByteMs = millis();
+    while (got < expected && (millis() - lastByteMs < 8000)) {
+      size_t avail = stream->available();
+      if (avail > 0) {
+        size_t toRead = min(avail, expected - got);
+        int n = stream->readBytes(frameBuf_ + got, toRead);
+        if (n > 0) {
+          got += static_cast<size_t>(n);
+          lastByteMs = millis();
+        }
+      } else if (!http_.connected()) {
+        break;
+      } else {
+        delay(2);
+      }
+    }
+
+    if (got == expected) {
+      http_.end(); // Keeps TCP/TLS socket alive when setReuse(true)!
+      res.ok = true;
+      res.data = frameBuf_;
+      res.len = got;
+      return res;
+    }
+    resetConnection(); // Partial read: discard socket so keep-alive framing stays clean
   }
   return res;
 }
 
 bool BridgeClient::getJson(const TabletConfig& cfg, const String& path, JsonDocument& doc, int* outCode) {
-  if (cfg.bridgeUrl.isEmpty()) return false;
-  WiFiClient plain;
-  WiFiClientSecure tls;
-  HTTPClient http;
-  http.setTimeout(15000);
-  if (!beginHttpForUrl(http, plain, tls, cfg.bridgeUrl + path)) return false;
-  attachBridgeHeaders(http, cfg);
-
-  int code = http.GET();
-  if (outCode) *outCode = code;
-  if (code != 200) {
-    http.end();
-    return false;
+  if (activeBaseUrl(cfg).isEmpty()) return false;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (!openRequest(cfg, path, 15000, false)) {
+      if (attempt == 0 && handleTransportFailure(cfg, -1)) continue;
+      return false;
+    }
+    int code = http_.GET();
+    if (outCode) *outCode = code;
+    if (code != 200) {
+      if (attempt == 0 && handleTransportFailure(cfg, code)) continue;
+      resetConnection();
+      return false;
+    }
+    String payload = http_.getString();
+    http_.end();
+    return deserializeJson(doc, payload) == DeserializationError::Ok;
   }
-  String payload = http.getString();
-  http.end();
-  return deserializeJson(doc, payload) == DeserializationError::Ok;
+  return false;
 }
 
 bool BridgeClient::postJson(const TabletConfig& cfg, const String& path, const String& jsonBody,
                             JsonDocument& doc, int* outCode) {
-  if (cfg.bridgeUrl.isEmpty()) return false;
-  WiFiClient plain;
-  WiFiClientSecure tls;
-  HTTPClient http;
-  if (!beginHttpForUrl(http, plain, tls, cfg.bridgeUrl + path, 60000)) return false; // Gemini lesson/quiz generation
-  attachBridgeHeaders(http, cfg);
-  http.addHeader("Content-Type", "application/json");
-
-  int code = http.POST(jsonBody);
-  if (outCode) *outCode = code;
-  if (code < 200 || code >= 300) {
-    http.end();
-    return false;
+  if (activeBaseUrl(cfg).isEmpty()) return false;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (!openRequest(cfg, path, 60000, false)) {
+      if (attempt == 0 && handleTransportFailure(cfg, -1)) continue;
+      return false;
+    }
+    http_.addHeader("Content-Type", "application/json");
+    int code = http_.POST(jsonBody);
+    if (outCode) *outCode = code;
+    if (code < 200 || code >= 300) {
+      if (attempt == 0 && handleTransportFailure(cfg, code)) continue;
+      resetConnection();
+      return false;
+    }
+    String payload = http_.getString();
+    http_.end();
+    if (payload.isEmpty()) return true;
+    return deserializeJson(doc, payload) == DeserializationError::Ok;
   }
-  String payload = http.getString();
-  http.end();
-  if (payload.isEmpty()) return true;
-  return deserializeJson(doc, payload) == DeserializationError::Ok;
+  return false;
 }
 
 PttUploadResult BridgeClient::uploadPttWav(const TabletConfig& cfg, const uint8_t* wavData, size_t wavLen,
                                            const String& mode, int flightIndex, const String& drillId) {
   PttUploadResult out;
-  if (cfg.bridgeUrl.isEmpty() || wavData == nullptr || wavLen < 44) return out;
+  if (activeBaseUrl(cfg).isEmpty() || wavData == nullptr || wavLen < 44) return out;
 
-  String url = cfg.bridgeUrl + "/api/v1/voice/ptt?mode=" + mode;
+  String path = "/api/v1/voice/ptt?mode=" + mode;
   if (flightIndex >= 0) {
-    url += "&flight_index=" + String(flightIndex);
+    path += "&flight_index=" + String(flightIndex);
   }
   if (!drillId.isEmpty()) {
-    url += "&drill_id=" + drillId;
+    path += "&drill_id=" + drillId;
   }
 
-  WiFiClient plain;
-  WiFiClientSecure tls;
-  HTTPClient http;
-  if (!beginHttpForUrl(http, plain, tls, url, 65000)) return out; // Multimodal audio + reasoning
-  attachBridgeHeaders(http, cfg);
-  http.addHeader("Content-Type", "audio/wav");
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (!openRequest(cfg, path, 65000, false)) {
+      if (attempt == 0 && handleTransportFailure(cfg, -1)) continue;
+      return out;
+    }
+    http_.addHeader("Content-Type", "audio/wav");
+    int code = http_.POST(const_cast<uint8_t*>(wavData), wavLen);
+    out.httpCode = code;
+    if (code != 200) {
+      if (attempt == 0 && handleTransportFailure(cfg, code)) continue;
+      resetConnection();
+      return out;
+    }
+    String body = http_.getString();
+    http_.end();
 
-  int code = http.POST(const_cast<uint8_t*>(wavData), wavLen);
-  out.httpCode = code;
-  if (code != 200) {
-    http.end();
+    JsonDocument doc;
+    if (deserializeJson(doc, body) == DeserializationError::Ok) {
+      out.ok = true;
+      out.replyId = doc["reply_id"] | "";
+      out.pages = doc["pages"] | 1;
+      out.audioId = doc["audio_id"] | "";
+      out.summary = doc["transcript_summary"] | "";
+    }
     return out;
-  }
-  String body = http.getString();
-  http.end();
-
-  JsonDocument doc;
-  if (deserializeJson(doc, body) == DeserializationError::Ok) {
-    out.ok = true;
-    out.replyId = doc["reply_id"] | "";
-    out.pages = doc["pages"] | 1;
-    out.audioId = doc["audio_id"] | "";
-    out.summary = doc["transcript_summary"] | "";
   }
   return out;
 }
 
 bool BridgeClient::streamAudioToSpeaker(const TabletConfig& cfg, const String& audioId,
                                         AudioEngine& audio, std::function<bool()> shouldCancel) {
-  if (cfg.bridgeUrl.isEmpty() || audioId.isEmpty() || !audio.isEnabled()) return false;
+  if (activeBaseUrl(cfg).isEmpty() || audioId.isEmpty() || !audio.isEnabled()) return false;
 
-  WiFiClient plain;
-  WiFiClientSecure tls;
-  HTTPClient http;
-  if (!beginHttpForUrl(http, plain, tls, cfg.bridgeUrl + "/api/v1/audio/" + audioId, 60000)) return false;
-  attachBridgeHeaders(http, cfg);
-
-  int code = http.GET();
-  if (code != 200) {
-    http.end();
+  String path = "/api/v1/audio/" + audioId;
+  int code = -1;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (!openRequest(cfg, path, 60000, false)) {
+      if (attempt == 0 && handleTransportFailure(cfg, -1)) continue;
+      return false;
+    }
+    code = http_.GET();
+    if (code == 200) break;
+    if (attempt == 0 && handleTransportFailure(cfg, code)) continue;
+    resetConnection();
     return false;
   }
+  if (code != 200) return false;
 
-  int totalLen = http.getSize();
-  WiFiClient* stream = http.getStreamPtr();
+  int totalLen = http_.getSize();
+  WiFiClient* stream = http_.getStreamPtr();
   audio.beginPcmStream();
 
   uint8_t chunk[1024];
   size_t leftover = 0;
   int remaining = totalLen;
   uint32_t lastByteMs = millis();
+  bool cancelled = false;
 
   while ((remaining != 0) && (millis() - lastByteMs < 6000)) {
-    if (shouldCancel && shouldCancel()) break;
+    if (shouldCancel && shouldCancel()) {
+      cancelled = true;
+      break;
+    }
     size_t avail = stream->available();
     if (avail > 0) {
       size_t maxRead = sizeof(chunk) - leftover;
@@ -233,7 +313,7 @@ bool BridgeClient::streamAudioToSpeaker(const TabletConfig& cfg, const String& a
         leftover = totalBytes & 1;
         if (leftover) chunk[0] = chunk[totalBytes - 1];
       }
-    } else if (!http.connected()) {
+    } else if (!http_.connected()) {
       break;
     } else {
       delay(2);
@@ -241,7 +321,11 @@ bool BridgeClient::streamAudioToSpeaker(const TabletConfig& cfg, const String& a
   }
 
   audio.endPcmStream();
-  http.end();
+  if (cancelled || remaining != 0) {
+    resetConnection(); // Unread bytes on wire: close socket cleanly so next keep-alive request isn't corrupted
+  } else {
+    http_.end();
+  }
   return true;
 }
 
@@ -251,7 +335,7 @@ bool BridgeClient::hasOfflineBundle() const {
 
 bool BridgeClient::syncOfflineBundle(const TabletConfig& cfg,
                                      std::function<void(const String&)> progressCb) {
-  if (!fsReady_ || cfg.bridgeUrl.isEmpty()) return false;
+  if (!fsReady_ || activeBaseUrl(cfg).isEmpty()) return false;
 
   JsonDocument remoteMan;
   if (!getJson(cfg, "/api/v1/offline/manifest", remoteMan)) return false;
@@ -291,22 +375,17 @@ bool BridgeClient::syncOfflineBundle(const TabletConfig& cfg,
       progressCb("Syncing " + String(idx) + "/" + String(total) + ": " + name);
     }
 
-    WiFiClient plain;
-    WiFiClientSecure tls;
-    HTTPClient http;
-    http.setTimeout(15000);
-    if (!beginHttpForUrl(http, plain, tls, cfg.bridgeUrl + "/api/v1/offline/asset/" + name)) {
+    if (!openRequest(cfg, "/api/v1/offline/asset/" + name, 15000, false)) {
       continue;
     }
-    attachBridgeHeaders(http, cfg);
-    if (http.GET() == 200) {
+    if (http_.GET() == 200) {
       File out = LittleFS.open(path, "w");
       if (out) {
-        http.writeToStream(&out);
+        http_.writeToStream(&out);
         out.close();
       }
     }
-    http.end();
+    http_.end();
   }
 
   File mf = LittleFS.open("/offline/manifest.json", "w");

@@ -2,6 +2,9 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <HTTPClient.h>
+#include <WiFiClient.h>
+#include <WiFiClientSecure.h>
 #include <functional>
 
 #include "app_config.h"
@@ -31,6 +34,12 @@ class BridgeClient {
  public:
   bool begin();
 
+  // Probe optional local LAN bridge URL (fast 600ms check); uses LAN at home and remote HTTPS away.
+  void probeFastEndpoint(const TabletConfig& cfg);
+  void resetConnection();
+  String activeBaseUrl(const TabletConfig& cfg) const;
+  bool isUsingLan() const { return usingLan_; }
+
   // Fetch packed 1bit (48,000 B) or 4gray (96,000 B) frame into PSRAM buffer
   ScreenFrameResult fetchScreen(const TabletConfig& cfg, const String& screenId,
                                 const String& queryParams);
@@ -58,6 +67,15 @@ class BridgeClient {
   int flushOfflineQueue(const TabletConfig& cfg);
 
  private:
+  bool openRequest(const TabletConfig& cfg, const String& path, uint16_t timeoutMs = 15000,
+                   bool collectEpdHeaders = false);
+  bool handleTransportFailure(const TabletConfig& cfg, int code);
+
   uint8_t* frameBuf_ = nullptr; // 96,000 B in 8 MB OPI PSRAM
   bool fsReady_ = false;
+  WiFiClient plainClient_;
+  WiFiClientSecure tlsClient_;
+  HTTPClient http_;
+  String activeBaseUrl_;
+  bool usingLan_ = false;
 };

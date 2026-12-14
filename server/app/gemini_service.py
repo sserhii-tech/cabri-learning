@@ -533,16 +533,102 @@ class GeminiCoachService:
         text = self._extract_text(data)
         return text, paginate_markdown(text)
 
+    async def grade_rt_drill(
+        self,
+        rt_drill: RtDrillStage,
+        weather: EhleWeather,
+        turns: list[tuple[str, str]],
+    ) -> tuple[str, list[str]]:
+        """Generate a concise Flight Instructor RT drill grade card from the session exchanges."""
+        station_lbl = rt_drill.frequency_label
+        checklist_txt = "; ".join(rt_drill.checklist)
+        if not self.api_key and self.allow_mock:
+            if turns:
+                reply = (
+                    f"## RT GRADE: PASS (9/10) — Stage {rt_drill.stage_num}\n"
+                    f"- **Station:** {station_lbl} | RWY {weather.active_rwy} | QNH {weather.qnh_hpa}\n"
+                    f"- **Nailed:** Clear PH-HCC callsign, concise EASA structure across {len(turns)} turn(s).\n"
+                    f"- **Tip:** Always read back QNH {weather.qnh_hpa} and active runway clearly.\n"
+                    f"- **Model Call:** {rt_drill.example_call}"
+                )
+            else:
+                reply = (
+                    f"## RT GRADE: PRACTICE — Stage {rt_drill.stage_num}\n"
+                    f"- No transmission captured yet on {station_lbl}.\n"
+                    f"- **Checklist:** {checklist_txt}\n"
+                    f"- **Model Call:** {rt_drill.example_call}"
+                )
+            return reply, paginate_markdown(reply)
+
+        if not turns:
+            reply = (
+                f"## RT GRADE: NO CALL RECORDED\n"
+                f"- **Stage {rt_drill.stage_num}:** {rt_drill.title} ({station_lbl})\n"
+                f"- **Current EHLE:** RWY {weather.active_rwy} ({weather.circuit_dir}), QNH {weather.qnh_hpa}\n"
+                f"- **Required elements:** {checklist_txt}\n"
+                f"- **Model Call:** {rt_drill.example_call}"
+            )
+            return reply, paginate_markdown(reply)
+
+        transcript_lines = []
+        for idx, (student_txt, atc_txt) in enumerate(turns[-6:], start=1):
+            transcript_lines.append(f"Turn {idx} Student (PH-HCC): {student_txt or '(audio)'}")
+            transcript_lines.append(f"Turn {idx} ATC: {atc_txt or '(audio)'}")
+        convo = "\n".join(transcript_lines)
+        prompt = (
+            f"Grade the student pilot's completed EHLE RT Drill.\n"
+            f"Stage {rt_drill.stage_num}: {rt_drill.title} ({rt_drill.level_badge}) on {station_lbl}.\n"
+            f"Live EHLE: RWY {weather.active_rwy} ({weather.circuit_dir}), QNH {weather.qnh_hpa} hPa.\n"
+            f"Required elements: {checklist_txt}\n"
+            f"Model call: {rt_drill.example_call}\n\n"
+            f"Recorded Radio Exchanges:\n{convo}\n\n"
+            "Write a concise Flight Instructor Grade Card for an 800x480 e-ink screen:\n"
+            "- Heading: `## RT GRADE: PASS (X/10)` or `## RT GRADE: PRACTICE (X/10)`\n"
+            "- 1 bullet: What the student nailed\n"
+            "- 1-2 bullets: Any missed WHO/WHERE/WHAT or QNH/runway readback\n"
+            "- 1 bullet: Crisp 1-line model phraseology\n"
+            "Keep under 110 words."
+        )
+        system_text = self._build_rt_system_prompt(weather)
+        gen_cfg: dict | None = None
+        if self.fast_model.lower().startswith(("gemini-3", "gemini-4")):
+            gen_cfg = {"thinkingConfig": {"thinkingLevel": "LOW"}}
+        data = await self._call_gemini(
+            [{"text": prompt}],
+            system_text,
+            model_override=self.fast_model,
+            extra_gen_config=gen_cfg,
+        )
+        text = self._extract_text(data) or (
+            f"## RT GRADE: COMPLETE — Stage {rt_drill.stage_num}\n"
+            f"- Nice work practicing {rt_drill.title}.\n"
+            f"- **Model Call:** {rt_drill.example_call}"
+        )
+        return text, paginate_markdown(text)
+
+    @staticmethod
+    def _clean_tts_text(text: str) -> str:
+        """Strip markdown tokens so pure TTS models read only the spoken script verbatim."""
+        cleaned = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
+        cleaned = re.sub(r"(?m)^\s*#{1,6}\s*", "", cleaned)
+        cleaned = re.sub(r"(?m)^\s*[-*•]\s+", "", cleaned)
+        cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "")
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        return cleaned[:900]
+
     async def synthesize_pcm16(self, text: str) -> bytes:
         if not self.api_key:
             return generate_tone_pcm16(660.0, 0.35, 16000)
+        spoken = self._clean_tts_text(text)
+        if not spoken:
+            return generate_tone_pcm16(520.0, 0.25, 16000)
         candidates: list[str] = []
         for m in (self.tts_model, "gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"):
             if m and m not in candidates:
                 candidates.append(m)
-        prompt_parts = [
-            {"text": f"Read aloud clearly as an aviation flight instructor / ATC controller: {text[:900]}"}
-        ]
+        # Pure TTS models (gemini-3.8-flash-tts) speak contents verbatim — do NOT prepend
+        # meta-instructions like "Read aloud clearly as an ATC controller:".
+        prompt_parts = [{"text": spoken}]
         for model_name in candidates:
             try:
                 data = await self._call_gemini(
