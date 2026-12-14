@@ -10,7 +10,7 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_model: str = "gemini-4-hydrogen"
     gemini_fast_model: str = "gemini-3.8-flash"
-    gemini_tts_model: str = "gemini-2.5-flash-preview-tts"
+    gemini_tts_model: str = "gemini-3.8-flash-tts"
     github_repo: str = "yaroslawaalice-W/cabri-g2-coach"
     github_token: str = ""
     github_pull_cache_seconds: int = 120
