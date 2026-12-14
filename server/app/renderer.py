@@ -17,7 +17,8 @@ from app.models import (
     ProgressLog,
     QuizData,
 )
-from app.rt_drills import EHLE_FREQUENCIES, RtDrillStage, freq_index_for_id
+from app.rt_drills import EHLE_FREQUENCIES, RT_DRILL_IDS, RtDrillStage, freq_index_for_id
+from app.rt_progress import RtProgressState, RtStageProgress
 
 
 def _clip_segment(
@@ -319,6 +320,7 @@ class EinkRenderer:
         battery_pct: int = 100,
         profile_label: str = "",
         cursor: int | None = None,
+        rt_passed_count: int = 0,
     ) -> Image.Image:
         """Render the 6-category Home menu with compact Day/EHLE strip."""
         img, draw, w, h = self._canvas(orientation)
@@ -359,7 +361,7 @@ class EinkRenderer:
             ("3. Communications trainer", "EHLE RT drills (123.680 / 135.180) & ATIS"),
             ("4. Simulator practice", "MSFS Live Coach, Missions & Debriefs"),
             ("5. Kneepad mode", "Checklists, EHLE Map, Limits & Flows"),
-            ("6. My Progress", f"{done}/37 days ({done_pct}%) • {len(progress.quiz_history)} quizzes"),
+            ("6. My Progress", f"{done}/37 days • {rt_passed_count}/11 RT • {len(progress.quiz_history)} quizzes"),
             ("7. Settings", "Profile, Volume, Wi-Fi & MSFS PC URL"),
         )
         selected_idx = cursor if cursor in range(len(categories)) else 0
@@ -474,6 +476,7 @@ class EinkRenderer:
         weather: EhleWeather,
         orientation: Orientation = "portrait",
         cursor: int | None = None,
+        rt_passed_count: int = 0,
     ) -> Image.Image:
         """Render Category 3: Communications Trainer hub."""
         return self._render_category_hub(
@@ -483,7 +486,7 @@ class EinkRenderer:
             banner_line2="ATIS 120.730 | DEL 123.680 | TWR 135.180 | INFO 124.300",
             items=[
                 ("1. Live EHLE ATIS & METAR", f"Wind {_format_wind_dir(weather.wind_dir_deg)}/{weather.wind_speed_kt}kt | QNH {weather.qnh_hpa} | Spoken ATIS"),
-                ("2. EHLE Radio Telephony Drill", "Hold PTT for Delivery/Tower phraseology critique"),
+                ("2. EHLE Radio Telephony Drill", f"{rt_passed_count}/11 stages passed • Hold PTT for ATC"),
                 ("3. EHLE Circuit & Frequencies", "South-side helicopter circuit diagram & callpoints"),
                 ("4. Back to Main Menu", "Return to 6-category Home screen"),
             ],
@@ -758,11 +761,20 @@ class EinkRenderer:
         orientation: Orientation = "portrait",
         cursor: int | None = None,
         active_freq_id: str | None = None,
+        stage_progress: RtStageProgress | None = None,
     ) -> Image.Image:
         """Render a progressive EHLE Radio Telephony (RT) training card with COM1 frequency selector."""
         img, draw, w, h = self._canvas(orientation)
         header_title = f"RT TRAINER • {stage.level_badge}"
-        y = self._draw_header(draw, w, header_title, f"{index + 1}/{max(1, total)}")
+        if stage_progress is not None and stage_progress.passed:
+            prog_tag = f"PASS {stage_progress.best_score}/10" if stage_progress.best_score is not None else "PASS"
+            hdr_badge = f"{prog_tag} • {index + 1}/{max(1, total)}"
+        elif stage_progress is not None:
+            prog_tag = f"PRAC {stage_progress.best_score}/10" if stage_progress.best_score is not None else "PRAC"
+            hdr_badge = f"{prog_tag} • {index + 1}/{max(1, total)}"
+        else:
+            hdr_badge = f"{index + 1}/{max(1, total)}"
+        y = self._draw_header(draw, w, header_title, hdr_badge)
         cw, cy_max = self._draw_softkeys(
             draw, w, h, orientation, ["Prev", "Next", "Example", "ATIS"], active_idx=None
         )
@@ -1085,12 +1097,14 @@ class EinkRenderer:
         best_msfs_score: int | None = None,
         passed_missions: int = 0,
         sync_label: str = "GitHub",
+        rt_state: RtProgressState | None = None,
+        rt_drills: list[RtDrillStage] | None = None,
     ) -> Image.Image:
-        """Render the 2-page PPL(H) Training Progress Viewer (Overview grid + Quiz/Weak-Spots log)."""
+        """Render the 2-page PPL(H) Training Progress Viewer (Syllabus + RT Drills + Quizzes + Weak Spots)."""
         img, draw, w, h = self._canvas(orientation)
         page = 0 if page_idx <= 0 else 1
         prof_tag = profile_label[:10].upper() if profile_label else "PILOT"
-        title = f"PROGRESS • {prof_tag}" if page == 0 else f"HISTORY & WEAK SPOTS • {prof_tag}"
+        title = f"PROGRESS • {prof_tag}" if page == 0 else f"RT, QUIZZES & WEAK SPOTS • {prof_tag}"
         y = self._draw_header(draw, w, title, f"P {page + 1}/2")
         cw, cy_max = self._draw_softkeys(
             draw, w, h, orientation, ["Overview", "History", "Sync Log", "Home"], active_idx=page
@@ -1112,28 +1126,33 @@ class EinkRenderer:
         done_count = len(completed_set)
         done_pct = int(round((done_count / 37.0) * 100))
 
+        rt_stages_map = rt_state.stages if rt_state is not None else {}
+        rt_total = len(RT_DRILL_IDS)
+        rt_passed = sum(1 for did in RT_DRILL_IDS if rt_stages_map.get(did) and rt_stages_map[did].passed)
+        rt_practiced = sum(1 for did in RT_DRILL_IDS if did in rt_stages_map)
+
         if page == 0:
             # 1. 37-Day Syllabus Card with progress bar + visual day grid
             is_port = orientation == "portrait"
             cols = 10 if is_port else 13
             rows = (37 + cols - 1) // cols
-            cell_h = 28 if is_port else 24
+            cell_h = 26 if is_port else 22
             cell_gap = 4
             grid_h = rows * cell_h + (rows - 1) * cell_gap
-            card1_h = (56 if is_port else 48) + grid_h + 14
-            c1_y0 = y + 8
+            card1_h = (52 if is_port else 44) + grid_h + 10
+            c1_y0 = y + 6
             c1_y1 = c1_y0 + card1_h
             draw.rounded_rectangle([14, c1_y0, cw - 14, c1_y1], radius=8, outline=0, width=2)
             draw.text(
-                (24, c1_y0 + 8),
+                (24, c1_y0 + 7),
                 f"37-DAY SYLLABUS  •  NEXT DAY {progress.next_day}  ({done_count}/37 = {done_pct}%)",
                 fill=0,
                 font=self.f_b_sm if is_port else self.f_b_xs,
             )
 
             # Progress bar
-            bar_y0 = c1_y0 + (32 if is_port else 27)
-            bar_h = 12 if is_port else 10
+            bar_y0 = c1_y0 + (30 if is_port else 25)
+            bar_h = 11 if is_port else 9
             bar_x0, bar_x1 = 24, cw - 24
             draw.rectangle([bar_x0, bar_y0, bar_x1, bar_y0 + bar_h], outline=0, width=2)
             fill_w = int((bar_x1 - bar_x0 - 4) * min(1.0, done_count / 37.0))
@@ -1142,9 +1161,9 @@ class EinkRenderer:
 
             # 37-day completion grid
             gx0 = 24
-            gw = (cw - 48)
+            gw = cw - 48
             cell_w = max(20, (gw - cell_gap * (cols - 1)) // cols)
-            gy0 = bar_y0 + bar_h + (10 if is_port else 8)
+            gy0 = bar_y0 + bar_h + (8 if is_port else 6)
             for day_num in range(1, 38):
                 idx = day_num - 1
                 r = idx // cols
@@ -1171,42 +1190,86 @@ class EinkRenderer:
                 th = tb[3] - tb[1]
                 draw.text((cx0 + (cell_w - tw) // 2, cy0 + (cell_h - th) // 2 - 1), lbl, fill=fg, font=fnt)
 
-            # 2. 3-Column Metrics Strip
-            m_y0 = c1_y1 + (10 if is_port else 8)
-            m_h = 74 if is_port else 62
+            # 2. 4-Column Metrics Strip (Quizzes, RT Drills, Weak Spots, MSFS Sim)
+            m_y0 = c1_y1 + (8 if is_port else 6)
+            m_h = 68 if is_port else 56
             m_y1 = m_y0 + m_h
-            gap = 8
-            box_w = (cw - 28 - 2 * gap) // 3
+            gap = 6
+            box_w = (cw - 28 - 3 * gap) // 4
             sim_sub = (
-                f"Best {best_msfs_score}/100"
+                f"Best {best_msfs_score}"
                 if best_msfs_score is not None
-                else (f"Last {latest_msfs_score}/100" if latest_msfs_score is not None else f"{passed_missions}/9 msn")
+                else (f"Last {latest_msfs_score}" if latest_msfs_score is not None else f"{passed_missions}/9 msn")
             )
             stats = [
-                ("QUIZZES", str(len(progress.quiz_history)), f"Avg {avg_quiz_pct}%" if avg_quiz_pct is not None else "No scores"),
-                ("WEAK SPOTS", str(len(progress.weak_spots_to_drill)), "To drill" if progress.weak_spots_to_drill else "All clear"),
+                ("QUIZZES", str(len(progress.quiz_history)), f"Avg {avg_quiz_pct}%" if avg_quiz_pct is not None else "None"),
+                ("RT DRILLS", f"{rt_passed}/{rt_total}", f"{rt_practiced} tried" if rt_practiced else "Stage 0"),
+                ("WEAK SPTS", str(len(progress.weak_spots_to_drill)), "To drill" if progress.weak_spots_to_drill else "Clear"),
                 ("MSFS SIM", f"{flight_count} flts", sim_sub),
             ]
             for i, (s_hdr, s_val, s_sub) in enumerate(stats):
                 bx0 = 14 + i * (box_w + gap)
                 bx1 = bx0 + box_w
                 draw.rounded_rectangle([bx0, m_y0, bx1, m_y1], radius=7, outline=0, width=2)
-                draw.text((bx0 + 10, m_y0 + 6), s_hdr, fill=0, font=self.f_b_xxs)
-                draw.text((bx0 + 10, m_y0 + (24 if is_port else 20)), s_val, fill=0, font=self.f_b_md if is_port else self.f_b_sm)
-                draw.text((bx0 + 10, m_y1 - (20 if is_port else 17)), s_sub[:14], fill=0, font=self.f_xxs)
+                draw.text((bx0 + 7, m_y0 + 5), s_hdr, fill=0, font=self.f_b_xxs)
+                draw.text(
+                    (bx0 + 7, m_y0 + (22 if is_port else 18)),
+                    s_val,
+                    fill=0,
+                    font=self.f_b_sm if is_port else self.f_b_xs,
+                )
+                draw.text((bx0 + 7, m_y1 - (18 if is_port else 15)), s_sub[:11], fill=0, font=self.f_xxs)
 
-            # 3. Recent Quizzes Card
-            q_y0 = m_y1 + (10 if is_port else 8)
-            q_y1 = cy_max - 24
+            # 3. 11-Stage EHLE RT Drills Strip (0..10 visual completion cells)
+            rt_y0 = m_y1 + (8 if is_port else 6)
+            rt_cell_h = 26 if is_port else 22
+            rt_h = (32 if is_port else 26) + rt_cell_h + 10
+            rt_y1 = rt_y0 + rt_h
+            draw.rounded_rectangle([14, rt_y0, cw - 14, rt_y1], radius=8, outline=0, width=2)
+            draw.text(
+                (24, rt_y0 + 6),
+                f"EHLE RT DRILLS  •  {rt_passed}/{rt_total} PASSED ({rt_practiced} PRACTICED)",
+                fill=0,
+                font=self.f_b_xs if is_port else self.f_b_xxs,
+            )
+            rt_gap = 4
+            rt_cell_w = max(20, (cw - 48 - rt_gap * (rt_total - 1)) // rt_total)
+            rt_gy0 = rt_y0 + (28 if is_port else 23)
+            for s_idx, did in enumerate(RT_DRILL_IDS):
+                rec = rt_stages_map.get(did)
+                rx0 = 24 + s_idx * (rt_cell_w + rt_gap)
+                rx1 = rx0 + rt_cell_w
+                ry1 = rt_gy0 + rt_cell_h
+                if rec is not None and rec.passed:
+                    draw.rounded_rectangle([rx0, rt_gy0, rx1, ry1], radius=4, fill=0, outline=0, width=1)
+                    rfg = 255
+                    rfnt = self.f_b_xxs
+                elif rec is not None:
+                    draw.rounded_rectangle([rx0, rt_gy0, rx1, ry1], radius=4, fill=255, outline=0, width=3)
+                    rfg = 0
+                    rfnt = self.f_b_xxs
+                else:
+                    draw.rounded_rectangle([rx0, rt_gy0, rx1, ry1], radius=4, fill=255, outline=0, width=1)
+                    rfg = 0
+                    rfnt = self.f_xxs
+                rlbl = str(s_idx)
+                tb = draw.textbbox((0, 0), rlbl, font=rfnt)
+                tw = tb[2] - tb[0]
+                th = tb[3] - tb[1]
+                draw.text((rx0 + (rt_cell_w - tw) // 2, rt_gy0 + (rt_cell_h - th) // 2 - 1), rlbl, fill=rfg, font=rfnt)
+
+            # 4. Recent Quizzes Card
+            q_y0 = rt_y1 + (8 if is_port else 6)
+            q_y1 = cy_max - 22
             draw.rounded_rectangle([14, q_y0, cw - 14, q_y1], radius=8, outline=0, width=2)
-            draw.text((24, q_y0 + 7), "RECENT QUIZZES", fill=0, font=self.f_b_sm if is_port else self.f_b_xs)
-            draw.text((cw - 140, q_y0 + 9), f"Sync: {sync_label[:10]}", fill=0, font=self.f_xxs)
-            draw.line([22, q_y0 + 28, cw - 22, q_y0 + 28], fill=0, width=1)
-            row_y = q_y0 + 34
-            row_step = 28 if is_port else 22
+            draw.text((24, q_y0 + 6), "RECENT QUIZZES", fill=0, font=self.f_b_sm if is_port else self.f_b_xs)
+            draw.text((cw - 134, q_y0 + 8), f"Sync: {sync_label[:10]}", fill=0, font=self.f_xxs)
+            draw.line([22, q_y0 + 26, cw - 22, q_y0 + 26], fill=0, width=1)
+            row_y = q_y0 + 31
+            row_step = 26 if is_port else 20
             recent = list(reversed(progress.quiz_history))
             if not recent:
-                draw.text((24, row_y + 4), "No quizzes completed yet. Press HOME -> Quiz!", fill=0, font=self.f_sm)
+                draw.text((24, row_y + 2), "No quizzes completed yet. Press HOME -> Quiz!", fill=0, font=self.f_xs)
             else:
                 for qh in recent:
                     if row_y + row_step > q_y1 - 4:
@@ -1221,62 +1284,108 @@ class EinkRenderer:
                     row_y += row_step
 
             draw.text(
-                (16, cy_max - 19),
-                "S2/Knob: Full History & Weak Spots | S3: Pull Latest Sync",
+                (16, cy_max - 18),
+                "S2/Knob: RT Scores, Quiz Log & Weak Spots | S3: Sync GH",
                 fill=0,
                 font=self.f_xxs,
             )
             return img
 
-        # Page 2: Full Quiz History (top) + Weak Spots to Drill (bottom)
+        # Page 2: RT Drill Stage Scores (top) + Quiz History (mid) + Weak Spots (bottom)
         is_port = orientation == "portrait"
-        usable_top = y + 8
-        usable_bot = cy_max - 24
-        split_y = usable_top + int((usable_bot - usable_top) * 0.50)
+        usable_top = y + 6
+        usable_bot = cy_max - 22
+        total_h = max(240, usable_bot - usable_top)
+        rt_card_h = int(total_h * (0.34 if is_port else 0.42))
+        quiz_card_h = int(total_h * (0.33 if is_port else 0.29))
 
-        # Top card: Quiz History
-        draw.rounded_rectangle([14, usable_top, cw - 14, split_y - 6], radius=8, outline=0, width=2)
+        # Top card: 11-Stage RT Drill Breakdown (2 columns)
+        rt_y0 = usable_top
+        rt_y1 = rt_y0 + rt_card_h
+        draw.rounded_rectangle([14, rt_y0, cw - 14, rt_y1], radius=8, outline=0, width=2)
+        draw.text(
+            (24, rt_y0 + 6),
+            f"EHLE RT DRILLS ({rt_passed}/{rt_total} PASSED)",
+            fill=0,
+            font=self.f_b_xs if is_port else self.f_b_xxs,
+        )
+        draw.line([22, rt_y0 + 24, cw - 22, rt_y0 + 24], fill=0, width=1)
+        rt_short_names = [
+            "0 Basics", "1 Startup", "2 Hover Taxi", "3 Downwind", "4 Landing", "5 Leave Cct",
+            "6 Inbound", "7 Go-Around", "8 Say Again", "9 PAN-PAN", "10 MAYDAY",
+        ]
+        if rt_drills and len(rt_drills) == rt_total:
+            rt_short_names = [
+                f"{d.stage_num} {d.title.split('.', 1)[-1].strip()[:13]}"
+                for d in rt_drills
+            ]
+        col_w = (cw - 48) // 2
+        rt_row_step = max(18, (rt_card_h - 32) // 6)
+        for s_idx, did in enumerate(RT_DRILL_IDS):
+            col = 0 if s_idx < 6 else 1
+            row = s_idx if s_idx < 6 else (s_idx - 6)
+            rx = 24 + col * (col_w + 8)
+            ry = rt_y0 + 28 + row * rt_row_step
+            if ry + 14 > rt_y1 - 4:
+                continue
+            rec = rt_stages_map.get(did)
+            if rec is not None and rec.passed:
+                st_txt = f"PASS {rec.best_score}" if rec.best_score is not None else "PASS"
+            elif rec is not None:
+                st_txt = f"PRAC {rec.best_score}" if rec.best_score is not None else "PRAC"
+            else:
+                st_txt = "--"
+            sb = draw.textbbox((0, 0), st_txt, font=self.f_b_xxs)
+            st_w = sb[2] - sb[0]
+            nm_txt = self._truncate_to_width(draw, rt_short_names[s_idx], self.f_xxs, max(60, col_w - st_w - 8))
+            draw.text((rx, ry), nm_txt, fill=0, font=self.f_xxs)
+            draw.text((rx + col_w - st_w - 4, ry), st_txt, fill=0, font=self.f_b_xxs)
+
+        # Middle card: Quiz History
+        qz_y0 = rt_y1 + 6
+        qz_y1 = qz_y0 + quiz_card_h
+        draw.rounded_rectangle([14, qz_y0, cw - 14, qz_y1], radius=8, outline=0, width=2)
         avg_str = f"  |  Avg {avg_quiz_pct}%" if avg_quiz_pct is not None else ""
         draw.text(
-            (24, usable_top + 7),
+            (24, qz_y0 + 6),
             f"QUIZ HISTORY ({len(progress.quiz_history)}{avg_str})",
             fill=0,
-            font=self.f_b_sm if is_port else self.f_b_xs,
+            font=self.f_b_xs if is_port else self.f_b_xxs,
         )
-        draw.line([22, usable_top + 28, cw - 22, usable_top + 28], fill=0, width=1)
-        qy = usable_top + 34
-        q_step = 26 if is_port else 21
+        draw.line([22, qz_y0 + 24, cw - 22, qz_y0 + 24], fill=0, width=1)
+        qy = qz_y0 + 28
+        q_step = 22 if is_port else 18
         recent = list(reversed(progress.quiz_history))
         if not recent:
-            draw.text((24, qy + 6), "No quizzes recorded yet.", fill=0, font=self.f_sm)
+            draw.text((24, qy + 4), "No quizzes recorded yet.", fill=0, font=self.f_xs)
         else:
             for qh in recent:
-                if qy + q_step > split_y - 10:
+                if qy + q_step > qz_y1 - 4:
                     break
                 sc_txt = qh.score.strip()
-                sb = draw.textbbox((0, 0), sc_txt, font=self.f_b_xs)
+                sb = draw.textbbox((0, 0), sc_txt, font=self.f_b_xxs)
                 sc_w = sb[2] - sb[0]
-                topic_txt = self._truncate_to_width(draw, qh.topic, self.f_xs, max(100, (cw - 56) - sc_w - 12))
-                draw.text((24, qy), topic_txt, fill=0, font=self.f_xs)
-                draw.text((cw - 24 - sc_w, qy), sc_txt, fill=0, font=self.f_b_xs)
+                topic_txt = self._truncate_to_width(draw, qh.topic, self.f_xxs, max(100, (cw - 56) - sc_w - 12))
+                draw.text((24, qy), topic_txt, fill=0, font=self.f_xxs)
+                draw.text((cw - 24 - sc_w, qy), sc_txt, fill=0, font=self.f_b_xxs)
                 qy += q_step
 
         # Bottom card: Weak Spots to Drill
-        ws_y0 = split_y + 4
+        ws_y0 = qz_y1 + 6
         draw.rounded_rectangle([14, ws_y0, cw - 14, usable_bot], radius=8, outline=0, width=2)
         draw.text(
-            (24, ws_y0 + 7),
+            (24, ws_y0 + 6),
             f"WEAK SPOTS TO DRILL ({len(progress.weak_spots_to_drill)})",
             fill=0,
-            font=self.f_b_sm if is_port else self.f_b_xs,
+            font=self.f_b_xs if is_port else self.f_b_xxs,
         )
-        draw.line([22, ws_y0 + 28, cw - 22, ws_y0 + 28], fill=0, width=1)
+        draw.line([22, ws_y0 + 24, cw - 22, ws_y0 + 24], fill=0, width=1)
         spots = progress.weak_spots_to_drill or ["All clear! No weak spots logged."]
         ws_body = "\n".join(f"{idx}. {spot}" for idx, spot in enumerate(spots, start=1))
-        self._draw_fitted_wrapped(draw, ws_body, 24, ws_y0 + 34, cw - 48, usable_bot - 6)
+        self._draw_fitted_wrapped(draw, ws_body, 24, ws_y0 + 28, cw - 48, usable_bot - 5)
 
         draw.text(
-            (16, cy_max - 19),
+            (16, cy_max - 18),
             "S1/Knob: Back to 37-Day Overview | S3: Pull Latest Sync",
             fill=0,
             font=self.f_xxs,
