@@ -194,6 +194,7 @@ class TabletApp {
   String lastCoachSeverity_ = "ok";
   String lastCoachFingerprint_;
   uint32_t lastCoachPollMs_ = 0;
+  uint32_t coachDrillStartedMs_ = 0;
   int coachPartialCount_ = 0;
   bool coachMuted_ = false;
   bool coachResultSynced_ = false;
