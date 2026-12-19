@@ -44,7 +44,7 @@ from app.models import (
 from app.msfs_store import MsfsFlightStore
 from app.offline_packer import OfflinePacker
 from app.prefetch_manager import PrefetchManager
-from app.prefetch_store import StaticAudioCache, compute_context_signature
+from app.prefetch_store import StaticAudioCache, coach_tts_cache_key, compute_context_signature
 from app.profiles import ProfileStore
 from app.renderer import EinkRenderer
 from app.rt_drills import get_rt_drill, list_rt_drills
@@ -922,6 +922,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if pcm is None:
             raise HTTPException(status_code=404, detail="Audio clip not found")
         return Response(content=pcm, media_type="application/octet-stream")
+
+    @app.get("/api/v1/tts/pcm", dependencies=[Depends(require_token)])
+    async def get_tts_pcm(text: str = Query(min_length=1, max_length=320)):
+        """Synthesize (or serve disk-cached) 16 kHz 16-bit mono PCM for short spoken cues (e.g. MSFS Live Coach)."""
+        norm = " ".join(text.split()).strip()
+        if not norm:
+            raise HTTPException(status_code=400, detail="Text must not be empty")
+        audio_id = coach_tts_cache_key(norm)
+        pcm = state["audio_clips"].get(audio_id) or audio_cache.get(audio_id)
+        cache_hit = pcm is not None
+        if pcm is None:
+            pcm = await gemini.synthesize_pcm16(norm)
+            if pcm:
+                audio_cache.put(audio_id, pcm)
+        if pcm:
+            state["audio_clips"][audio_id] = pcm
+        return Response(
+            content=pcm or b"",
+            media_type="application/octet-stream",
+            headers={
+                "X-Audio-Id": audio_id,
+                "X-Cache": "HIT" if cache_hit else "MISS",
+            },
+        )
+
+    @app.post("/api/v1/tts/warm_coach", dependencies=[Depends(require_token)])
+    async def warm_coach_tts():
+        """Trigger background pre-warming of core MSFS Live Coach spoken callouts."""
+        existing = state.get("coach_warm_task")
+        if existing is None or existing.done():
+            state["coach_warm_task"] = asyncio.create_task(prefetch_mgr.warm_coach_audio())
+            started = True
+        else:
+            started = False
+        return {"ok": True, "started": started}
 
     async def _render_screen_image(
         screen_id: str,

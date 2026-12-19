@@ -10,11 +10,78 @@ from app.gemini_service import GeminiCoachService
 from app.mission_store import MissionStore
 from app.models import EhleWeather, ProfileConfig, ProgressLog
 from app.msfs_store import MsfsFlightStore
-from app.prefetch_store import PrefetchStore, StaticAudioCache, compute_context_signature
+from app.prefetch_store import PrefetchStore, StaticAudioCache, coach_tts_cache_key, compute_context_signature
 from app.profiles import ProfileStore
 from app.rt_drills import list_rt_drills
 
 logger = logging.getLogger("cabri_bridge.prefetch")
+
+# Core spoken callouts emitted by msfs-companion Live Coach (pre-warmed once onto Synology disk
+# so ESP32 eyes-out hover/circuit voice coaching plays in <20 ms with zero TTS wait).
+LIVE_COACH_CORE_PHRASES: tuple[str, ...] = (
+    # Priority-1 Safety Warnings
+    "Vortex ring state! Forward cyclic!",
+    "Rotor RPM low, lower collective",
+    "Rotor RPM high, raise collective",
+    "High manifold pressure, ease collective",
+    "Warning! North of runway, return to south side circuit",
+    # Hover & 4-Axis Corrections
+    "Hold steady",
+    "Easy collective up, right pedal",
+    "Easy collective down, left pedal",
+    "Collective up, right pedal",
+    "Collective down, left pedal",
+    "Forward cyclic",
+    "Aft cyclic",
+    "Left cyclic",
+    "Right cyclic",
+    "Right pedal",
+    "Left pedal",
+    "Raise collective smoothly, right pedal and slight right cyclic",
+    "Pick up to hover",
+    "Pick up to four foot hover",
+    "Establish four foot hover",
+    "Stop drift before touchdown",
+    "Check sink rate",
+    "Lower collective smoothly to set down",
+    "Hold hover stop",
+    # Pedal Turns, Takeoff, Circuit, Approaches & Autorotation
+    "Begin steady pedal turn",
+    "Ease pedal, slow rotation",
+    "Forward cyclic, accelerate through E T L",
+    "Passing E T L, forward cyclic",
+    "Climb at fifty knots",
+    "Climb to five hundred feet",
+    "Climb on profile",
+    "Collective up for climb",
+    "Ease collective slightly",
+    "Forward cyclic, target fifty knots",
+    "Aft cyclic, target fifty knots",
+    "Adjust cyclic for fifty knots",
+    "Hold five hundred feet",
+    "Adjust altitude to five hundred feet",
+    "Adjust speed to seventy knots",
+    "Downwind on profile",
+    "On profile",
+    "Final approach",
+    "On approach glide",
+    "Aft cyclic, slow down",
+    "Forward cyclic, speed up",
+    "Aft cyclic, slow approach",
+    "Forward cyclic for airspeed",
+    "Aft cyclic, decelerate to hover",
+    "Aft cyclic, decelerate to hover stop",
+    "Lower collective for glide",
+    "Arrest sink rate with collective",
+    "Approach for touch and go",
+    "Final approach, full stop",
+    "Enter autorotation, collective down, left pedal, split needles",
+    "Autorotation glide on profile",
+    "Forward cyclic for glide speed",
+    "Aft cyclic, hold sixty to eighty knots",
+    "Flare! Aft cyclic!",
+    "Level skids and cushion with collective",
+)
 
 
 class PrefetchManager:
@@ -177,6 +244,25 @@ class PrefetchManager:
                     pcm = await self.gemini.synthesize_pcm16(stage.example_call)
                     self.audio_cache.put(audio_id, pcm)
                     synthesized += 1
+            return synthesized
+
+    async def warm_coach_audio(self) -> int:
+        """Pre-synthesize core MSFS Live Coach spoken callouts onto disk cache (idempotent)."""
+        if not self.gemini.api_key:
+            return 0
+        async with self._audio_lock:
+            synthesized = 0
+            for phrase in LIVE_COACH_CORE_PHRASES:
+                audio_id = coach_tts_cache_key(phrase)
+                if not self.audio_cache.has(audio_id):
+                    try:
+                        pcm = await self.gemini.synthesize_pcm16(phrase)
+                        if pcm:
+                            self.audio_cache.put(audio_id, pcm)
+                            synthesized += 1
+                    except Exception as exc:
+                        logger.warning("Coach TTS warm failed for %r: %s", phrase, exc)
+                    await asyncio.sleep(0.05)
             return synthesized
 
     async def refresh_profile(

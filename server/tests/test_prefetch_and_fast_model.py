@@ -247,3 +247,34 @@ async def test_gemini_uses_fast_model_and_lean_prompt_for_rt_and_primary_for_qui
         qz_url, qz_body = captured[-1]
         assert "/models/gemini-4-hydrogen:generateContent" in qz_url
         assert "ETL blowback" in qz_body["contents"][0]["parts"][0]["text"]
+
+
+def test_tts_pcm_endpoint_caches_on_disk_and_warm_coach(tmp_path: Path):
+    settings = Settings(
+        _env_file=None,
+        device_token="coach-tts-tok",
+        gemini_api_key="",
+        github_token="",
+        data_dir=tmp_path,
+        allow_mock_ai=True,
+        prefetch_enabled=False,
+    )
+    app = create_app(settings)
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer coach-tts-tok"}
+
+    r1 = client.get("/api/v1/tts/pcm?text=Vortex+ring+state!+Forward+cyclic!", headers=headers)
+    assert r1.status_code == 200
+    assert r1.headers["X-Cache"] == "MISS"
+    assert len(r1.content) > 0 and len(r1.content) % 2 == 0
+
+    # Normalized case/whitespace hits the exact same cached audio clip
+    r2 = client.get("/api/v1/tts/pcm?text=vortex+ring+state!++forward+cyclic!", headers=headers)
+    assert r2.status_code == 200
+    assert r2.headers["X-Cache"] == "HIT"
+    assert r2.content == r1.content
+
+    # Warm endpoint accepts request cleanly
+    w = client.post("/api/v1/tts/warm_coach", headers=headers)
+    assert w.status_code == 200 and w.json()["ok"] is True
+

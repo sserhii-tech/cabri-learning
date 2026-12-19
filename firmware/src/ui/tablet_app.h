@@ -53,6 +53,13 @@ struct OfflineChecklist {
   std::vector<bool> checked;
 };
 
+struct CoachVoiceClip {
+  String text;
+  uint8_t* pcm = nullptr;
+  size_t bytes = 0;
+  uint32_t lastUsedMs = 0;
+};
+
 class TabletApp {
  public:
   void begin();
@@ -108,6 +115,9 @@ class TabletApp {
   void drawLiveCoachActive(bool forceFull = false);
   void drawLiveCoachResult(bool forceFull = false);
   void updateLiveCoachLedAndChime();
+  void resetCoachSpeechState();
+  void maybeSpeakCoachCue(const CoachLiveState& st);
+  void speakCoachPhrase(const String& text);
 
   static constexpr uint32_t IDLE_SLEEP_TIMEOUT_MS = 180000; // 3 minutes
   static constexpr uint32_t LIVE_COACH_POLL_MS = 850;
@@ -182,4 +192,10 @@ class TabletApp {
   int coachPartialCount_ = 0;
   bool coachMuted_ = false;
   bool coachResultSynced_ = false;
+  bool coachWarmTriggered_ = false;
+  String lastSpokenCoachText_;
+  String lastSpokenCoachSev_ = "ok";
+  int lastSpokenPhaseIdx_ = -1;
+  uint32_t lastCoachSpeakMs_ = 0;
+  std::vector<CoachVoiceClip> coachVoiceCache_;
 };

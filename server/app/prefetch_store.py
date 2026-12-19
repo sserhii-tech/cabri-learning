@@ -276,10 +276,17 @@ class PrefetchStore:
         }
 
 
-class StaticAudioCache:
-    """Persistent disk cache for reusable static PCM16 clips (EHLE ATIS & RT example calls)."""
+def coach_tts_cache_key(text: str) -> str:
+    """Stable disk-safe cache key for a short spoken TTS phrase."""
+    norm = " ".join((text or "").split()).strip().lower()
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:14]
+    return f"tts_{digest}"
 
-    def __init__(self, cache_dir: Path, max_files: int = 64):
+
+class StaticAudioCache:
+    """Persistent disk cache for reusable static PCM16 clips (EHLE ATIS, RT examples & Live Coach cues)."""
+
+    def __init__(self, cache_dir: Path, max_files: int = 160):
         self.cache_dir = cache_dir
         self.max_files = max_files
         self.cache_dir.mkdir(parents=True, exist_ok=True)

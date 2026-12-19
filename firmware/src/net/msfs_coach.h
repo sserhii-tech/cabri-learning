@@ -34,8 +34,10 @@ struct CoachLiveState {
   float elapsedS = 0.0f;
   int liveScoreEst = 100;
   String severity = "ok"; // ok | advisory | caution | warning
+  String cueCode;
   String headline = "STANDBY";
   String detail;
+  String spoken;
   String collective = "hold";   // up | down | hold
   String cyclicPitch = "hold";  // forward | aft | hold
   String cyclicRoll = "hold";   // left | right | hold

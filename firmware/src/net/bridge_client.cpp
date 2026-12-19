@@ -329,6 +329,62 @@ bool BridgeClient::streamAudioToSpeaker(const TabletConfig& cfg, const String& a
   return true;
 }
 
+size_t BridgeClient::fetchTtsPcm(const TabletConfig& cfg, const String& encodedText,
+                                 uint8_t* outBuf, size_t maxBytes) {
+  if (activeBaseUrl(cfg).isEmpty() || encodedText.isEmpty() || outBuf == nullptr || maxBytes < 64) {
+    return 0;
+  }
+  String path = "/api/v1/tts/pcm?text=" + encodedText;
+  int code = -1;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (!openRequest(cfg, path, 15000, false)) {
+      if (attempt == 0 && handleTransportFailure(cfg, -1)) continue;
+      return 0;
+    }
+    code = http_.GET();
+    if (code == 200) break;
+    if (attempt == 0 && handleTransportFailure(cfg, code)) continue;
+    resetConnection();
+    return 0;
+  }
+  if (code != 200) return 0;
+
+  int totalLen = http_.getSize();
+  WiFiClient* stream = http_.getStreamPtr();
+  size_t got = 0;
+  int remaining = totalLen;
+  uint32_t lastByteMs = millis();
+
+  while ((remaining != 0) && (millis() - lastByteMs < 6000)) {
+    size_t avail = stream->available();
+    if (avail > 0) {
+      size_t space = maxBytes - got;
+      if (space == 0) break;
+      size_t toRead = min(avail, space);
+      if (remaining > 0 && static_cast<size_t>(remaining) < toRead) {
+        toRead = static_cast<size_t>(remaining);
+      }
+      int n = stream->readBytes(outBuf + got, toRead);
+      if (n > 0) {
+        got += static_cast<size_t>(n);
+        if (remaining > 0) remaining -= n;
+        lastByteMs = millis();
+      }
+    } else if (!http_.connected()) {
+      break;
+    } else {
+      delay(2);
+    }
+  }
+
+  if (remaining != 0) {
+    resetConnection();
+  } else {
+    http_.end();
+  }
+  return got & ~static_cast<size_t>(1); // Ensure even byte length for int16_t PCM samples
+}
+
 bool BridgeClient::hasOfflineBundle() const {
   return fsReady_ && LittleFS.exists("/offline/manifest.json");
 }
