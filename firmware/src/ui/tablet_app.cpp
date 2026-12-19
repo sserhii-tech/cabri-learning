@@ -669,8 +669,13 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
             coachPartialCount_ = 0;
             coachResultSynced_ = false;
             resetCoachSpeechState();
+            coachDrillStartedMs_ = millis();
             screen_ = AppScreen::LIVE_COACH_ACTIVE;
             pollLiveCoachActive(true);
+            // Discard any S1 bounce / impatient re-tap buffered during start/TTS so it cannot trigger S1 Finish!
+            InputEvent dropEv;
+            while (input_.popEvent(dropEv)) {}
+            coachDrillStartedMs_ = millis();
           } else {
             audio_.playChime(ChimeKind::INCORRECT);
             display_.drawToast("Could not start drill on PC");
@@ -691,6 +696,10 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
 
     case AppScreen::LIVE_COACH_ACTIVE: {
       if (ev.type == InputEventType::SOFTKEY_1) {
+        if ((millis() - coachDrillStartedMs_) < 2000) {
+          DebugLog::logf("[COACH] Ignored S1 Finish within 2s of drill start");
+          break;
+        }
         audio_.playChime(ChimeKind::COMPLETE);
         display_.drawToast("Finishing drill & scoring...");
         CoachDrillResult res;
@@ -704,10 +713,15 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
             speakCoachPhrase("Drill complete. Score " + String(res.overallScore) + " out of 100.");
           }
         } else {
+          DebugLog::logf("[COACH] finishDrill returned no valid result -> returning to picker");
           input_.setPttLed(online_ ? PttLedState::READY_DIM_GREEN : PttLedState::OFF);
           openLiveCoachPicker();
         }
       } else if (ev.type == InputEventType::SOFTKEY_2) {
+        if ((millis() - coachDrillStartedMs_) < 2000) {
+          DebugLog::logf("[COACH] Ignored S2 Abort within 2s of drill start");
+          break;
+        }
         audio_.playChime(ChimeKind::INCORRECT);
         msfsCoach_.abortDrill(cfg_.msfsUrl);
         input_.setPttLed(online_ ? PttLedState::READY_DIM_GREEN : PttLedState::OFF);
@@ -749,8 +763,13 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
             coachPartialCount_ = 0;
             coachResultSynced_ = false;
             resetCoachSpeechState();
+            coachDrillStartedMs_ = millis();
             screen_ = AppScreen::LIVE_COACH_ACTIVE;
             pollLiveCoachActive(true);
+            // Discard any S1 bounce / impatient re-tap buffered during start/TTS so it cannot trigger S1 Finish!
+            InputEvent dropEv;
+            while (input_.popEvent(dropEv)) {}
+            coachDrillStartedMs_ = millis();
           }
         }
       } else if (ev.type == InputEventType::SOFTKEY_3) {
@@ -2092,10 +2111,14 @@ void TabletApp::openLiveCoachPicker() {
     lastCoachFingerprint_ = "";
     coachPartialCount_ = 0;
     resetCoachSpeechState();
+    coachDrillStartedMs_ = millis();
     screen_ = AppScreen::LIVE_COACH_ACTIVE;
     updateLiveCoachLedAndChime();
-    maybeSpeakCoachCue(st);
     drawLiveCoachActive(true);
+    maybeSpeakCoachCue(st);
+    InputEvent dropEv;
+    while (input_.popEvent(dropEv)) {}
+    coachDrillStartedMs_ = millis();
     return;
   }
 
@@ -2218,8 +2241,12 @@ void TabletApp::pollLiveCoachActive(bool forceRedraw) {
   }
 
   updateLiveCoachLedAndChime();
-  // Speak callout BEFORE blocking E-Ink refresh so eyes-out warnings & axis cues are immediate!
-  maybeSpeakCoachCue(st);
+  // On ongoing live polls (forceRedraw == false), speak BEFORE E-Ink refresh so in-flight warnings
+  // and axis corrections are immediate. On initial drill entry (forceRedraw == true), draw the
+  // cockpit view first so the user sees the drill started right away, then speak the opening cue.
+  if (!forceRedraw) {
+    maybeSpeakCoachCue(st);
+  }
 
   // Build compact state fingerprint so we avoid unnecessary E-Ink flickers
   String fp = st.severity + "|" + st.headline + "|" + st.collective + "|" +
@@ -2236,6 +2263,10 @@ void TabletApp::pollLiveCoachActive(bool forceRedraw) {
     if (doFull) coachPartialCount_ = 0;
     else ++coachPartialCount_;
     drawLiveCoachActive(doFull);
+  }
+
+  if (forceRedraw) {
+    maybeSpeakCoachCue(st);
   }
 }
 
