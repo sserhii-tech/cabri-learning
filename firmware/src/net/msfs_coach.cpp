@@ -101,8 +101,10 @@ bool MsfsCoachClient::fetchState(const String& baseUrl, CoachLiveState& outState
 
   JsonObject cue = st["primary_cue"];
   outState.severity = cue["severity"] | "ok";
+  outState.cueCode = cue["code"] | "";
   outState.headline = cue["headline"] | "SELECT A DRILL";
   outState.detail = cue["detail"] | "";
+  outState.spoken = cue["spoken"] | "";
 
   JsonObject axes = cue["axes"];
   outState.collective = axes["collective"] | "hold";

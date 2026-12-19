@@ -58,6 +58,9 @@ class BridgeClient {
   bool streamAudioToSpeaker(const TabletConfig& cfg, const String& audioId,
                             AudioEngine& audio, std::function<bool()> shouldCancel);
 
+  // Fetch cached 16 kHz mono PCM16 for a short spoken cue via GET /api/v1/tts/pcm?text=...
+  size_t fetchTtsPcm(const TabletConfig& cfg, const String& encodedText, uint8_t* outBuf, size_t maxBytes);
+
   // LittleFS Offline Flight-Bag bundle management (/offline/ & /queue/pending_sync.json)
   bool syncOfflineBundle(const TabletConfig& cfg, std::function<void(const String&)> progressCb = nullptr);
   bool loadOfflineFrame(const String& assetName, ScreenFrameResult& out, bool is4Gray = false);

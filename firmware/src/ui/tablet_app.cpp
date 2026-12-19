@@ -713,6 +713,7 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
             lastCoachFingerprint_ = "";
             coachPartialCount_ = 0;
             coachResultSynced_ = false;
+            resetCoachSpeechState();
             screen_ = AppScreen::LIVE_COACH_ACTIVE;
             pollLiveCoachActive(true);
           } else {
@@ -744,6 +745,9 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
           input_.setPttLed(online_ ? PttLedState::READY_DIM_GREEN : PttLedState::OFF);
           screen_ = AppScreen::LIVE_COACH_RESULT;
           drawLiveCoachResult(true);
+          if (!coachMuted_) {
+            speakCoachPhrase("Drill complete. Score " + String(res.overallScore) + " out of 100.");
+          }
         } else {
           input_.setPttLed(online_ ? PttLedState::READY_DIM_GREEN : PttLedState::OFF);
           openLiveCoachPicker();
@@ -789,6 +793,7 @@ void TabletApp::handleEvent(const InputEvent& rawEv) {
             lastCoachFingerprint_ = "";
             coachPartialCount_ = 0;
             coachResultSynced_ = false;
+            resetCoachSpeechState();
             screen_ = AppScreen::LIVE_COACH_ACTIVE;
             pollLiveCoachActive(true);
           }
@@ -2248,6 +2253,13 @@ void TabletApp::openLiveCoachPicker() {
   }
 
   display_.drawToast("Connecting to MSFS Live Coach...");
+  // Kick off background pre-warming of Cabri G2 Live Coach spoken callouts on cabri-bridge (once per boot)
+  if (online_ && !coachWarmTriggered_) {
+    coachWarmTriggered_ = true;
+    JsonDocument warmResp;
+    bridge_.postJson(cfg_, "/api/v1/tts/warm_coach", "{}", warmResp);
+  }
+
   // Check if a drill is already running on the PC — jump straight into cockpit view!
   CoachLiveState st;
   CoachDrillResult res;
@@ -2258,9 +2270,11 @@ void TabletApp::openLiveCoachPicker() {
     lastCoachSeverity_ = st.severity;
     lastCoachFingerprint_ = "";
     coachPartialCount_ = 0;
+    resetCoachSpeechState();
     screen_ = AppScreen::LIVE_COACH_ACTIVE;
-    drawLiveCoachActive(true);
     updateLiveCoachLedAndChime();
+    maybeSpeakCoachCue(st);
+    drawLiveCoachActive(true);
     return;
   }
 
@@ -2376,10 +2390,15 @@ void TabletApp::pollLiveCoachActive(bool forceRedraw) {
     coachResultSynced_ = false;
     screen_ = AppScreen::LIVE_COACH_RESULT;
     drawLiveCoachResult(true);
+    if (!coachMuted_) {
+      speakCoachPhrase("Drill complete. Score " + String(res.overallScore) + " out of 100.");
+    }
     return;
   }
 
   updateLiveCoachLedAndChime();
+  // Speak callout BEFORE blocking E-Ink refresh so eyes-out warnings & axis cues are immediate!
+  maybeSpeakCoachCue(st);
 
   // Build compact state fingerprint so we avoid unnecessary E-Ink flickers
   String fp = st.severity + "|" + st.headline + "|" + st.collective + "|" +
@@ -2414,6 +2433,133 @@ void TabletApp::updateLiveCoachLedAndChime() {
     input_.setPttLed(PttLedState::COACH_OK_GREEN);
   }
   lastCoachSeverity_ = sev;
+}
+
+void TabletApp::resetCoachSpeechState() {
+  lastSpokenCoachText_ = "";
+  lastSpokenCoachSev_ = "ok";
+  lastSpokenPhaseIdx_ = -1;
+  lastCoachSpeakMs_ = 0;
+}
+
+void TabletApp::maybeSpeakCoachCue(const CoachLiveState& st) {
+  if (coachMuted_ || !audio_.isEnabled() || !online_) return;
+  String phrase = st.spoken;
+  phrase.trim();
+  if (phrase.isEmpty()) {
+    phrase = st.headline;
+    phrase.trim();
+  }
+  if (phrase.isEmpty() || phrase == "STANDBY" || phrase == "SELECT A DRILL") return;
+
+  uint32_t now = millis();
+  uint32_t sinceLast = (lastCoachSpeakMs_ == 0) ? 999999UL : (now - lastCoachSpeakMs_);
+  bool isSame = (phrase == lastSpokenCoachText_);
+  bool phaseChanged = (st.phaseIndex != lastSpokenPhaseIdx_);
+  bool shouldSpeak = false;
+
+  if (st.severity == "warning") {
+    // Immediate safety callout; repeat every 3.5s if warning persists
+    shouldSpeak = (!isSame) || (sinceLast >= 3500);
+  } else if (phaseChanged) {
+    // Announce every new drill phase transition immediately
+    shouldSpeak = true;
+  } else if (st.severity == "caution" || st.severity == "advisory") {
+    // Calm CFI cadence: announce new corrections after 1.6s, repeat persistent deviation after 4.8s
+    shouldSpeak = (!isSame && sinceLast >= 1600) || (isSame && sinceLast >= 4800);
+  } else {
+    // Routine "ok" ("Hold steady" / "On profile"): confirm once when recovering from a correction
+    shouldSpeak = (lastCoachSpeakMs_ == 0) || (lastSpokenCoachSev_ != "ok" && sinceLast >= 1800);
+  }
+
+  if (!shouldSpeak) return;
+
+  speakCoachPhrase(phrase);
+  lastSpokenCoachText_ = phrase;
+  lastSpokenCoachSev_ = st.severity;
+  lastSpokenPhaseIdx_ = st.phaseIndex;
+  lastCoachSpeakMs_ = millis();
+  lastCoachPollMs_ = lastCoachSpeakMs_;
+}
+
+void TabletApp::speakCoachPhrase(const String& text) {
+  if (coachMuted_ || !audio_.isEnabled() || !online_ || text.isEmpty()) return;
+
+  const uint8_t* pcmPtr = nullptr;
+  size_t pcmBytes = 0;
+
+  // 1. Check ESP32 PSRAM voice cache (0 ms playback!)
+  for (auto& clip : coachVoiceCache_) {
+    if (clip.text == text && clip.pcm != nullptr && clip.bytes >= 4) {
+      clip.lastUsedMs = millis();
+      pcmPtr = clip.pcm;
+      pcmBytes = clip.bytes;
+      DebugLog::logf("[COACH] Voice HIT (PSRAM): \"%s\" (%u B)", text.c_str(), static_cast<unsigned>(pcmBytes));
+      break;
+    }
+  }
+
+  // 2. Cache miss -> fetch 16 kHz mono PCM from cabri-bridge (disk-cached ~15 ms on LAN)
+  if (pcmPtr == nullptr) {
+    static constexpr size_t kMaxClipBytes = 160000; // 5.0 s @ 16 kHz 16-bit mono
+    uint8_t* tmp = static_cast<uint8_t*>(ps_malloc(kMaxClipBytes));
+    if (tmp == nullptr) return;
+
+    uint32_t t0 = millis();
+    size_t got = bridge_.fetchTtsPcm(cfg_, urlEncode(text), tmp, kMaxClipBytes);
+    if (got < 4) {
+      free(tmp);
+      DebugLog::logf("[COACH] Voice fetch failed for \"%s\"", text.c_str());
+      return;
+    }
+    DebugLog::logf("[COACH] Voice fetched \"%s\" (%u B in %lu ms)", text.c_str(),
+                   static_cast<unsigned>(got), static_cast<unsigned long>(millis() - t0));
+
+    uint8_t* exact = static_cast<uint8_t*>(ps_malloc(got));
+    if (exact != nullptr) {
+      memcpy(exact, tmp, got);
+      free(tmp);
+      // Evict least-recently-used clip if cache is full (24 clips ~= 1.2 MB of 8 MB PSRAM)
+      if (coachVoiceCache_.size() >= 24) {
+        size_t lruIdx = 0;
+        for (size_t i = 1; i < coachVoiceCache_.size(); ++i) {
+          if (coachVoiceCache_[i].lastUsedMs < coachVoiceCache_[lruIdx].lastUsedMs) {
+            lruIdx = i;
+          }
+        }
+        if (coachVoiceCache_[lruIdx].pcm != nullptr) {
+          free(coachVoiceCache_[lruIdx].pcm);
+        }
+        coachVoiceCache_.erase(coachVoiceCache_.begin() + static_cast<ptrdiff_t>(lruIdx));
+      }
+      CoachVoiceClip clip;
+      clip.text = text;
+      clip.pcm = exact;
+      clip.bytes = got;
+      clip.lastUsedMs = millis();
+      coachVoiceCache_.push_back(clip);
+      pcmPtr = exact;
+      pcmBytes = got;
+    } else {
+      // Fallback: play from tmp without caching
+      audio_.playPcm16Mono(reinterpret_cast<const int16_t*>(tmp), got / 2);
+      free(tmp);
+      return;
+    }
+  }
+
+  // Stream in 64 ms chunks so buttons (Finish / Abort / Mute) stay responsive mid-sentence
+  audio_.beginPcmStream();
+  const int16_t* samples = reinterpret_cast<const int16_t*>(pcmPtr);
+  size_t totalSamples = pcmBytes / 2;
+  size_t off = 0;
+  while (off < totalSamples) {
+    size_t n = min<size_t>(1024, totalSamples - off);
+    audio_.writePcmStreamChunk(samples + off, n);
+    off += n;
+    input_.poll();
+  }
+  audio_.endPcmStream();
 }
 
 void TabletApp::drawLiveCoachActive(bool forceFull) {
