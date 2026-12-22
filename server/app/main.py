@@ -420,7 +420,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/quiz/generate", dependencies=[Depends(require_token)])
     async def quiz_generate(req: QuizGenerateRequest, prof: ProfileConfig = Depends(resolve_profile)):
         pstore = prefetch_mgr.store_for(prof.id)
-        queued = pstore.pop_quiz(req.count)
+        queued = pstore.pop_quiz(req.count, expected_focus_version=resolve_focus_version(cfg.study_focus_mode))
         was_cached = queued is not None
         if queued is not None:
             quiz = queued
