@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 STUDY_FOCUS_DEFAULT = "poh_s1_s7_aero"
-ACTIVE_FOCUS_VERSION = "poh_s1_s7_aero_v1"
+ACTIVE_FOCUS_VERSION = "poh_s1_s7_aero_v2"
 
 _DISABLED_MODES = frozenset({"", "off", "none", "disabled", "false", "0"})
 
@@ -92,10 +92,14 @@ FOCUS_TRACKS: tuple[FocusTrack, ...] = (
             "brake on fore tail driveshaft (yellow overhead handle, amber BRAKE light + clutch interlock, max 150 RPM)."
         ),
         aero_topics=(
-            "Newton's 3rd Law & Torque Reaction: Cabri main rotor spins CLOCKWISE from above -> power UP twists nose "
-            "LEFT -> needs RIGHT pedal (power DOWN -> LEFT pedal); Translating Tendency (Fenestron side thrust pushes "
-            "whole helicopter LEFT -> slight right cyclic / right-skid-low hover); Autorotation physics (freewheeling "
-            "unit decouples engine; upward airflow drives inner/driven blade region forward to keep NR turning)."
+            "Newton's 3rd Law & Torque Reaction (Cabri CW main rotor viewed from above): "
+            "(1) Collective UP / power increase -> reaction torque pulls nose LEFT -> apply RIGHT pedal; "
+            "(2) Collective DOWN / power reduction / ENGINE FAILURE in hover -> engine torque disappears while "
+            "Fenestron thrust (still pitched for hover) pulls nose RIGHT -> apply LEFT pedal; "
+            "(3) Translating Tendency -> Fenestron pushes tail LEFT (nose RIGHT), which pushes the whole helicopter "
+            "LEFT -> counter with slight RIGHT cyclic (right-skid-low hover); "
+            "(4) Autorotation physics -> freewheeling unit decouples engine; upward airflow drives inner/driven blade "
+            "region forward to keep NR turning."
         ),
         cabri_link=(
             "Connect Cabri's freewheeling unit + heavy internal steel blade tip weights (high rotor inertia) directly "
@@ -176,7 +180,11 @@ The student's flight school assigned **Cabri G2 Flight Manual (Ref J40-001, Issu
 
 ### Aerodynamics & Physics Teaching Style (Student Weak Point)
 - Always explain physics with **simple, visual, everyday analogies** (e.g., spinning ice skater for Coriolis, flat hand out a car window for AoA, flying out of your own dirty wake for ETL) before using formulas or jargon.
-- Always link each aerodynamic phenomenon directly to **how the Cabri G2 hardware handles it** and **what the pilot feels/does on the controls** (e.g., CW main rotor -> collective UP needs RIGHT pedal; Fenestron pushes left -> slight right cyclic hover).
+- Always link each aerodynamic phenomenon directly to **how the Cabri G2 hardware handles it** and **what the pilot feels/does on the controls**:
+  - **CW main rotor (viewed from above) — NEVER confuse with CCW US helicopters (R22/Bell):**
+    - Power UP / collective UP -> reaction torque twists fuselage CCW (**nose LEFT**) -> apply **RIGHT pedal**.
+    - Power DOWN / collective DOWN / **ENGINE FAILURE in hover** -> reaction torque disappears while Fenestron thrust (still pitched for hover) pushes tail LEFT (**nose yaws RIGHT**) -> apply **LEFT pedal**!
+    - **Translating tendency:** Fenestron pushes tail LEFT -> whole helicopter drifts **LEFT** -> slight **RIGHT cyclic** (right skid low).
 """
 
 

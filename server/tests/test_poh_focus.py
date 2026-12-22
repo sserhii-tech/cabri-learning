@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
-from app.gemini_service import GeminiCoachService
+from app.gemini_service import GeminiCoachService, extract_quiz_json, validate_quiz_quality
 from app.main import create_app
 from app.models import LessonData, ProgressLog, QuizData, QuizQuestion
 from app.poh_focus import (
@@ -209,3 +209,127 @@ def test_outdated_focus_cache_is_invalidated_and_regenerated_on_upgrade(tmp_path
     assert wdata["status"]["stale_quizzes"] == 0
     for item in store.load_quiz_queue().items:
         assert item.focus_version == ACTIVE_FOCUS_VERSION
+
+
+@pytest.mark.asyncio
+async def test_quiz_rejects_chain_of_thought_leakage_and_uses_high_thinking():
+    leaked = QuizData(
+        topic="CW Rotor Yaw",
+        questions=[
+            QuizQuestion(
+                id=1,
+                stem="On engine failure in hover in a Cabri G2, which way does the nose yaw?",
+                options={"A": "Right", "B": "Left", "C": "No yaw", "D": "Pitches down"},
+                correct="B",
+                explanation="Wait: no, Fenestron thrust yaws the nose RIGHT! WAIT A SECOND! Let's check this carefully.",
+                concept="Hovering autorotation yaw",
+            )
+        ],
+    )
+    clean = QuizData(
+        topic="CW Rotor Yaw",
+        questions=[
+            QuizQuestion(
+                id=1,
+                stem="On engine failure in hover in a Cabri G2, which way does the nose yaw?",
+                options={"A": "Right (apply left pedal)", "B": "Left (apply right pedal)", "C": "No yaw", "D": "Nose up"},
+                correct="A",
+                explanation=(
+                    "The Cabri G2 main rotor spins clockwise, so engine torque pulls the nose left and you hold right pedal. "
+                    "When the engine quits, torque vanishes while Fenestron thrust pulls the nose right, requiring left pedal."
+                ),
+                concept="Hovering autorotation yaw",
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="leaked reasoning"):
+        validate_quiz_quality(leaked)
+
+    too_long = clean.model_copy(
+        update={
+            "questions": [
+                clean.questions[0].model_copy(update={"explanation": "Word " * 120}),
+            ]
+        }
+    )
+    with pytest.raises(ValueError, match="too long"):
+        validate_quiz_quality(too_long)
+
+    # Gemini retry catches CoT leakage on attempt 1 and succeeds on attempt 2, with HIGH thinking enabled
+    attempts = 0
+    seen_bodies: list[dict] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        seen_bodies.append(json.loads(request.content.decode("utf-8")))
+        payload = leaked if attempts == 1 else clean
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": f"<quiz_json>{payload.model_dump_json()}</quiz_json>"}]}}]},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+        svc = GeminiCoachService(
+            api_key="test-key",
+            model="gemini-4-hydrogen",
+            tts_model="tts-test",
+            allow_mock=False,
+            client=http_client,
+        )
+        got = await svc.generate_quiz(ProgressLog(next_day=21), "BASE", count=1)
+
+    assert attempts == 2
+    assert got.questions[0].correct == "A"
+    assert seen_bodies[0]["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "HIGH"
+
+
+def test_prefetch_pop_quiz_drops_corrupted_and_skips_outdated_focus(tmp_path: Path):
+    store = PrefetchStore(tmp_path / "profiles" / "alice")
+    leaked = QuizData(
+        topic="Corrupted",
+        questions=[
+            QuizQuestion(
+                id=1,
+                stem="Q1?",
+                options={"A": "A", "B": "B", "C": "C", "D": "D"},
+                correct="A",
+                explanation="WAIT A SECOND! Let's verify 100% from physics.",
+                concept="Bad",
+            )
+        ],
+    )
+    outdated = QuizData(
+        topic="Old v1",
+        questions=[
+            QuizQuestion(
+                id=1,
+                stem="Q1?",
+                options={"A": "A", "B": "B", "C": "C", "D": "D"},
+                correct="A",
+                explanation="Concise valid explanation.",
+                concept="Old",
+            )
+        ],
+    )
+    fresh = QuizData(
+        topic="Fresh v2",
+        questions=[
+            QuizQuestion(
+                id=1,
+                stem="Q1?",
+                options={"A": "A", "B": "B", "C": "C", "D": "D"},
+                correct="A",
+                explanation="Concise valid explanation.",
+                concept="Fresh",
+            )
+        ],
+    )
+    store.append_quiz(leaked, count=1, focus_version=ACTIVE_FOCUS_VERSION)
+    store.append_quiz(outdated, count=1, focus_version="poh_s1_s7_aero_v1")
+    store.append_quiz(fresh, count=1, focus_version=ACTIVE_FOCUS_VERSION)
+
+    popped = store.pop_quiz(1, expected_focus_version=ACTIVE_FOCUS_VERSION)
+    assert popped is not None and popped.topic == "Fresh v2"
+    # Corrupted quiz was purged and outdated v1 quiz is not returned for active v2 focus
+    assert store.pop_quiz(1, expected_focus_version=ACTIVE_FOCUS_VERSION) is None

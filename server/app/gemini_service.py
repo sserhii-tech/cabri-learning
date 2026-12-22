@@ -19,12 +19,44 @@ from app.rt_drills import EhleFrequency, RtDrillStage
 
 logger = logging.getLogger("cabri_bridge.gemini")
 
+MAX_QUIZ_EXPLANATION_CHARS = 480
+
+_COT_LEAK_RE = re.compile(
+    r"(?i)(?:"
+    r"\bwait\s+a\s+second\b"
+    r"|\bwait\s*[:—–\-]"
+    r"|\bwait,\s*no\b"
+    r"|\blet'?s\s+(?:re-?)?(?:check|verify|double[- ]?check|think|re-?read|recalculate)\b"
+    r"|\bwhy\s+did\s+i\b"
+    r"|\bactually,\s*(?:no|wait)\b"
+    r"|\bhold\s+on\s*[:—–\-!]"
+    r"|\bscratch\s+that\b"
+    r"|\bi\s+almost\s+wrote\b"
+    r"|\bmy\s+mistake\b"
+    r")"
+)
+
+
+def validate_quiz_quality(quiz: QuizData) -> QuizData:
+    """Reject quizzes with chain-of-thought leakage or rambling explanations."""
+    for q in quiz.questions:
+        if len(q.explanation) > MAX_QUIZ_EXPLANATION_CHARS:
+            raise ValueError(
+                f"Quiz question {q.id} explanation too long ({len(q.explanation)} > {MAX_QUIZ_EXPLANATION_CHARS} chars)"
+            )
+        fields = [q.stem, q.explanation, *q.options.values()]
+        for text in fields:
+            m = _COT_LEAK_RE.search(text)
+            if m:
+                raise ValueError(f"Quiz question {q.id} contains leaked reasoning/self-correction ({m.group(0)!r})")
+    return quiz
+
 
 def extract_quiz_json(text: str) -> QuizData:
     match = re.search(r"<quiz_json>(.*?)</quiz_json>", text, flags=re.DOTALL)
     raw = match.group(1) if match else text.strip()
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.DOTALL)
-    return QuizData.model_validate_json(raw)
+    return validate_quiz_quality(QuizData.model_validate_json(raw))
 
 
 def paginate_markdown(markdown: str, max_chars: int = 760) -> list[str]:
@@ -435,16 +467,29 @@ class GeminiCoachService:
                 f" Avoid repeating these already-queued concepts unless reinforcing a weak spot: {sample}."
             )
         focus_note = build_quiz_focus_directive(progress.next_day, count, self.study_focus_mode)
-        prompt = f"quiz me: {count} questions.{focus_note}{diversity_note}"
+        quality_rules = (
+            " Verify all Cabri G2 clockwise-rotor physics silently BEFORE writing <quiz_json>. "
+            "Every explanation MUST be 1-3 concise, confident sentences (<=260 chars) that directly justify "
+            "the correct option; NEVER include self-corrections, 'Wait...', or 'Let's check...' inside JSON."
+        )
+        prompt = f"quiz me: {count} questions.{focus_note}{quality_rules}{diversity_note}"
+        gen_cfg: dict | None = None
+        if self.model.lower().startswith(("gemini-3", "gemini-4")):
+            gen_cfg = {"thinkingConfig": {"thinkingLevel": "HIGH"}}
         last_err: Exception | None = None
         for attempt in range(2):
             if attempt == 1:
                 prompt = (
-                    f"quiz me: {count} questions.{focus_note}{diversity_note} Return ONLY valid JSON wrapped in "
-                    "<quiz_json>...</quiz_json> with keys topic and "
+                    f"quiz me: {count} questions.{focus_note}{quality_rules}{diversity_note} "
+                    "Return ONLY valid JSON wrapped in <quiz_json>...</quiz_json> with keys topic and "
                     "questions[{id,stem,options:{A,B,C,D},correct,explanation,concept}]."
                 )
-            data = await self._call_gemini([{"text": prompt}], sys_prompt)
+            data = await self._call_gemini(
+                [{"text": prompt}],
+                sys_prompt,
+                extra_gen_config=gen_cfg,
+                timeout=90.0,
+            )
             try:
                 return extract_quiz_json(self._extract_text(data))
             except Exception as err:

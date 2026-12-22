@@ -10,6 +10,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from app.gemini_service import validate_quiz_quality
 from app.models import LessonData, ProgressLog, QuizData
 from app.poh_focus import ACTIVE_FOCUS_VERSION
 
@@ -199,20 +200,36 @@ class PrefetchStore:
         queue.updated_at = _utc_now_iso()
         _atomic_write_text(self.quiz_queue_path, queue.model_dump_json(indent=2))
 
-    def pop_quiz(self, count: int) -> QuizData | None:
-        """Pop the best matching pre-generated quiz (preferring fresh, falling back to stale for instant UX)."""
+    def pop_quiz(self, count: int, expected_focus_version: str | None = None) -> QuizData | None:
+        """Pop the best matching pre-generated quiz (preferring fresh, rejecting outdated focus or corrupted quizzes)."""
         queue = self.load_quiz_queue()
+        changed = False
+        cleaned: list[QueuedQuizRecord] = []
+        for item in queue.items:
+            try:
+                validate_quiz_quality(item.quiz)
+            except ValueError:
+                changed = True
+                continue
+            cleaned.append(item)
+        queue.items = cleaned
+
+        def _focus_ok(item: QueuedQuizRecord) -> bool:
+            return expected_focus_version is None or item.focus_version == expected_focus_version
+
         match_idx: int | None = None
         for idx, item in enumerate(queue.items):
-            if item.count == count and not item.stale:
+            if item.count == count and not item.stale and _focus_ok(item):
                 match_idx = idx
                 break
         if match_idx is None:
             for idx, item in enumerate(queue.items):
-                if item.count == count:
+                if item.count == count and _focus_ok(item):
                     match_idx = idx
                     break
         if match_idx is None:
+            if changed:
+                self.save_quiz_queue(queue)
             return None
         chosen = queue.items.pop(match_idx)
         self.save_quiz_queue(queue)
