@@ -43,6 +43,7 @@ from app.models import (
 )
 from app.msfs_store import MsfsFlightStore
 from app.offline_packer import OfflinePacker
+from app.poh_focus import resolve_focus_version
 from app.prefetch_manager import PrefetchManager
 from app.prefetch_store import StaticAudioCache, coach_tts_cache_key, compute_context_signature
 from app.profiles import ProfileStore
@@ -109,6 +110,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         cfg.allow_mock_ai,
         client=http_client,
         fast_model=cfg.gemini_fast_model,
+        study_focus_mode=cfg.study_focus_mode,
     )
     audio_cache = StaticAudioCache(cfg.data_dir / "audio_cache")
 
@@ -229,6 +231,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         quiz_questions=cfg.prefetch_quiz_questions,
         morning_hour=cfg.prefetch_morning_hour,
         prefetch_rt_audio=cfg.prefetch_rt_audio,
+        study_focus_mode=cfg.study_focus_mode,
     )
     app.state.prefetch_manager = prefetch_mgr
 
@@ -286,6 +289,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "prefetch": {
                 "enabled": cfg.prefetch_enabled,
                 "fast_model": gemini.fast_model,
+                "study_focus": resolve_focus_version(cfg.study_focus_mode),
                 **prefetch_mgr.store_for(prof.id).status_summary(),
             },
         }
@@ -367,9 +371,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not req.force_refresh and cached and cached.day == progress.next_day:
             prefetch_mgr.schedule_profile_refresh(prof.id, reason="lesson_prepare_hit")
             return {"day": cached.day, "title": cached.title, "pages": len(cached.pages), "cached": True}
+        active_focus_ver = resolve_focus_version(cfg.study_focus_mode)
         if not req.force_refresh:
-            disk_lesson = pstore.get_lesson(progress.next_day)
-            if disk_lesson is not None:
+            disk_rec = pstore.get_lesson_record(progress.next_day)
+            if disk_rec is not None and disk_rec.focus_version == active_focus_ver:
+                disk_lesson = disk_rec.lesson
                 state["lessons"][prof.id] = disk_lesson
                 prefetch_mgr.schedule_profile_refresh(prof.id, reason="lesson_disk_hit")
                 return {
@@ -389,8 +395,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             progress,
             latest_flight_id=latest_flight.session_id if latest_flight else None,
             rwy=wx.active_rwy,
+            focus_version=active_focus_ver,
         )
-        pstore.save_lesson(lesson, context_sig=ctx_sig, stale=False)
+        pstore.save_lesson(lesson, context_sig=ctx_sig, stale=False, focus_version=active_focus_ver)
         prefetch_mgr.schedule_profile_refresh(prof.id, reason="lesson_prepare_miss")
         return {"day": lesson.day, "title": lesson.title, "pages": len(lesson.pages), "cached": False}
 

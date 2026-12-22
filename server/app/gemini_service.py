@@ -7,6 +7,14 @@ import struct
 import wave
 import httpx
 from app.models import EhleWeather, LessonData, MissionEvaluation, MsfsFlightDebrief, ProgressLog, QuizData, QuizQuestion
+from app.poh_focus import (
+    STUDY_FOCUS_DEFAULT,
+    build_lesson_focus_directive,
+    build_priority_focus_system_block,
+    build_quiz_focus_directive,
+    is_focus_enabled,
+    select_focus_track,
+)
 from app.rt_drills import RtDrillStage
 
 logger = logging.getLogger("cabri_bridge.gemini")
@@ -260,6 +268,7 @@ class GeminiCoachService:
         allow_mock: bool = True,
         client: httpx.AsyncClient | None = None,
         fast_model: str | None = None,
+        study_focus_mode: str = STUDY_FOCUS_DEFAULT,
     ):
         self.api_key = api_key
         self.model = model
@@ -267,6 +276,7 @@ class GeminiCoachService:
         self.tts_model = tts_model
         self.allow_mock = allow_mock
         self._client = client
+        self.study_focus_mode = study_focus_mode
 
     @staticmethod
     def _build_rt_system_prompt(weather: EhleWeather | None = None) -> str:
@@ -302,6 +312,9 @@ class GeminiCoachService:
             f"## Current Progress JSON\n```json\n{progress.model_dump_json(indent=2)}\n```\n"
             f"Keep formatting concise and clean for an 800x480 e-ink aviation kneeboard."
         )
+        focus_block = build_priority_focus_system_block(self.study_focus_mode)
+        if focus_block:
+            prompt += f"\n\n{focus_block}"
         if weather is not None:
             prompt += f"\n\n## Live EHLE METAR\n{_format_ehle_weather(weather)}"
         if latest_flight is not None:
@@ -357,10 +370,19 @@ class GeminiCoachService:
         weather: EhleWeather | None = None,
     ) -> LessonData:
         if not self.api_key and self.allow_mock:
+            focus_banner = ""
+            if is_focus_enabled(self.study_focus_mode):
+                track = select_focus_track(progress.next_day)
+                focus_banner = (
+                    f"## Priority Focus: {track.title}\n"
+                    f"- {track.poh_topics}\n"
+                    f"- {track.aero_topics}\n\n"
+                )
             md = (
                 f"# Day {progress.next_day}: Approaches & Crosswind Precision\n\n"
+                f"{focus_banner}"
                 "## 1. Ground Study (30-45 min)\n"
-                "- Review Cabri POH Sec. 4 & FAA Ch. 9 steep (~15 deg) vs shallow (~6 deg) approaches.\n"
+                "- Review Cabri POH Sec. 1 & 7 alongside FAA Ch. 9 steep (~15 deg) vs shallow (~6 deg) approaches.\n"
                 "- Weak-spot refresher: collective controls glide angle; cyclic controls closure rate.\n"
                 "- Power reduction = LEFT pedal; losing ETL on final (<16 kt) = aft cyclic + up-collective + RIGHT pedal.\n\n"
                 "## 2. Key Numbers & Verbal Flow\n"
@@ -368,13 +390,15 @@ class GeminiCoachService:
                 "- Out-loud flow: Spot fixed -> Decel through 20 kt -> Anticipate ETL sink -> Right pedal + collective -> Hover 3 ft.\n\n"
                 "## 3. MSFS Exercise at EHLE\n"
                 "- Setup: EHLE RWY 23 (RH south-side circuit), 70 KIAS @ 500 ft AMSL, wind 320/10 kt.\n"
-                "- Radio (Tower 135.180): 'Lelystad Tower, PH-G2, right downwind Runway 23, full stop.'\n"
+                "- Radio (Tower 135.180): 'Lelystad Tower, PH-HCC, right downwind Runway 23, full stop.'\n"
                 "- Drill: 3x steep approaches to helipad + 90-deg right-crosswind hover (left pedal + right cyclic)."
             )
             return LessonData(day=progress.next_day, title=f"Day {progress.next_day} Prep", markdown=md, pages=paginate_markdown(md))
 
+        lesson_directive = build_lesson_focus_directive(progress.next_day, self.study_focus_mode)
+        lesson_prompt = f"new day\n\n{lesson_directive}" if lesson_directive else "new day"
         data = await self._call_gemini(
-            [{"text": "new day"}],
+            [{"text": lesson_prompt}],
             self._build_system_prompt(
                 instructions, progress, latest_flight=latest_flight, mission_eval=mission_eval, weather=weather
             ),
@@ -405,12 +429,13 @@ class GeminiCoachService:
             diversity_note = (
                 f" Avoid repeating these already-queued concepts unless reinforcing a weak spot: {sample}."
             )
-        prompt = f"quiz me: {count} questions.{diversity_note}"
+        focus_note = build_quiz_focus_directive(progress.next_day, count, self.study_focus_mode)
+        prompt = f"quiz me: {count} questions.{focus_note}{diversity_note}"
         last_err: Exception | None = None
         for attempt in range(2):
             if attempt == 1:
                 prompt = (
-                    f"quiz me: {count} questions.{diversity_note} Return ONLY valid JSON wrapped in "
+                    f"quiz me: {count} questions.{focus_note}{diversity_note} Return ONLY valid JSON wrapped in "
                     "<quiz_json>...</quiz_json> with keys topic and "
                     "questions[{id,stem,options:{A,B,C,D},correct,explanation,concept}]."
                 )
