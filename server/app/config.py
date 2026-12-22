@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     prefetch_quiz_questions: int = 10
     prefetch_morning_hour: int = 6
     prefetch_rt_audio: bool = True
+    study_focus_mode: str = "poh_s1_s7_aero"
 
 
 @lru_cache

@@ -10,6 +10,7 @@ from app.gemini_service import GeminiCoachService
 from app.mission_store import MissionStore
 from app.models import EhleWeather, ProfileConfig, ProgressLog
 from app.msfs_store import MsfsFlightStore
+from app.poh_focus import STUDY_FOCUS_DEFAULT, resolve_focus_version
 from app.prefetch_store import PrefetchStore, StaticAudioCache, coach_tts_cache_key, compute_context_signature
 from app.profiles import ProfileStore
 from app.rt_drills import list_rt_drills
@@ -101,6 +102,7 @@ class PrefetchManager:
         quiz_questions: int = 10,
         morning_hour: int = 6,
         prefetch_rt_audio: bool = True,
+        study_focus_mode: str = STUDY_FOCUS_DEFAULT,
     ):
         self.profile_store = profile_store
         self.weather_svc = weather_svc
@@ -113,6 +115,7 @@ class PrefetchManager:
         self.quiz_questions = max(1, quiz_questions)
         self.morning_hour = max(0, min(23, morning_hour))
         self.prefetch_rt_audio = prefetch_rt_audio
+        self.study_focus_mode = study_focus_mode
 
         self._profile_tasks: dict[str, asyncio.Task] = {}
         self._rerun_requested: set[str] = set()
@@ -283,10 +286,14 @@ class PrefetchManager:
         latest_flight = msfs_store.get_latest()
         mission_eval = mission_store.get_evaluation(latest_flight.session_id) if latest_flight else None
 
+        focus_ver = resolve_focus_version(self.study_focus_mode)
+        store.mark_outdated_focus_stale(focus_ver)
+
         ctx_sig = compute_context_signature(
             progress,
             latest_flight_id=latest_flight.session_id if latest_flight else None,
             rwy=wx.active_rwy,
+            focus_version=focus_ver,
         )
 
         target_days = [progress.next_day + offset for offset in range(self.lesson_count)]
@@ -317,14 +324,14 @@ class PrefetchManager:
             # Ensure lesson.day matches the requested target day even if model omitted/shifted it
             if lesson.day != day:
                 lesson = lesson.model_copy(update={"day": day})
-            store.save_lesson(lesson, context_sig=ctx_sig, stale=False)
+            store.save_lesson(lesson, context_sig=ctx_sig, stale=False, focus_version=focus_ver)
             lessons_generated += 1
             steps_done += 1
 
-        # Priority 1: Current day lesson must always be ready first
+        # Priority 1: Current day lesson must always be ready first (and match active study focus)
         cur_day = target_days[0]
         cur_rec = store.get_lesson_record(cur_day)
-        if _budget_left() and cur_rec is None:
+        if _budget_left() and (cur_rec is None or cur_rec.focus_version != focus_ver):
             await _generate_lesson_for_day(cur_day)
 
         # Priority 2: Ensure at least 1 quiz is immediately available in the queue
@@ -341,7 +348,7 @@ class PrefetchManager:
                 weather=wx,
                 avoid_concepts=avoid,
             )
-            store.append_quiz(quiz, count=self.quiz_questions, context_sig=ctx_sig)
+            store.append_quiz(quiz, count=self.quiz_questions, context_sig=ctx_sig, focus_version=focus_ver)
             quizzes_generated += 1
             steps_done += 1
 
@@ -350,7 +357,7 @@ class PrefetchManager:
             if not _budget_left():
                 break
             rec = store.get_lesson_record(day)
-            if rec is None:
+            if rec is None or rec.focus_version != focus_ver:
                 await _generate_lesson_for_day(day)
 
         # Priority 4: Fill remaining quiz queue up to quiz_count (e.g., 5 x 10 = 50 questions)
@@ -369,7 +376,7 @@ class PrefetchManager:
                 weather=wx,
                 avoid_concepts=avoid,
             )
-            store.append_quiz(quiz, count=self.quiz_questions, context_sig=ctx_sig)
+            store.append_quiz(quiz, count=self.quiz_questions, context_sig=ctx_sig, focus_version=focus_ver)
             quizzes_generated += 1
             steps_done += 1
 
@@ -390,6 +397,7 @@ class PrefetchManager:
                 progress,
                 latest_flight_id=latest_flight.session_id if latest_flight else None,
                 rwy=wx.active_rwy,
+                focus_version=focus_ver,
             )
             avoid = store.queued_concepts(exclude_slot_id=stale_item.slot_id)
             quiz = await self.gemini.generate_quiz(
@@ -401,7 +409,13 @@ class PrefetchManager:
                 weather=wx,
                 avoid_concepts=avoid,
             )
-            if store.replace_quiz_slot(stale_item.slot_id, quiz, count=stale_item.count, context_sig=ctx_sig):
+            if store.replace_quiz_slot(
+                stale_item.slot_id,
+                quiz,
+                count=stale_item.count,
+                context_sig=ctx_sig,
+                focus_version=focus_ver,
+            ):
                 quizzes_refreshed += 1
             steps_done += 1
 
