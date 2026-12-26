@@ -58,6 +58,8 @@ class QuizSubmitRequest(BaseModel):
     topic: str
     score: str
     missed_concepts: list[str] = Field(default_factory=list)
+    correct_concepts: list[str] = Field(default_factory=list)
+    quiz_id: str | None = None
     offline_id: str | None = None
 
 

@@ -14,6 +14,7 @@ from app.poh_focus import STUDY_FOCUS_DEFAULT, resolve_focus_version
 from app.prefetch_store import PrefetchStore, StaticAudioCache, coach_tts_cache_key, compute_context_signature
 from app.profiles import ProfileStore
 from app.rt_drills import list_rt_drills
+from app.srs_store import SrsStore
 
 logger = logging.getLogger("cabri_bridge.prefetch")
 
@@ -283,8 +284,10 @@ class PrefetchManager:
 
         msfs_store = MsfsFlightStore(self.profile_store.profile_dir(prof.id))
         mission_store = MissionStore(self.profile_store.profile_dir(prof.id))
+        srs_store = SrsStore(self.profile_store.profile_dir(prof.id))
         latest_flight = msfs_store.get_latest()
         mission_eval = mission_store.get_evaluation(latest_flight.session_id) if latest_flight else None
+        slot_cursor = 0
 
         focus_ver = resolve_focus_version(self.study_focus_mode)
         store.mark_outdated_focus_stale(focus_ver)
@@ -339,6 +342,13 @@ class PrefetchManager:
         matching_count = sum(1 for item in queue.items if item.count == self.quiz_questions)
         if _budget_left() and matching_count == 0:
             avoid = store.queued_concepts()
+            srs_plan = srs_store.build_quiz_plan(
+                external_weak_spots=progress.weak_spots_to_drill,
+                count=self.quiz_questions,
+                slot_index=slot_cursor,
+                exclude_concepts=avoid,
+            )
+            slot_cursor += 1
             quiz = await self.gemini.generate_quiz(
                 progress,
                 instructions,
@@ -347,6 +357,7 @@ class PrefetchManager:
                 mission_eval=mission_eval,
                 weather=wx,
                 avoid_concepts=avoid,
+                srs_plan=srs_plan,
             )
             store.append_quiz(quiz, count=self.quiz_questions, context_sig=ctx_sig, focus_version=focus_ver)
             quizzes_generated += 1
@@ -367,6 +378,13 @@ class PrefetchManager:
             if len(matching) >= self.quiz_count:
                 break
             avoid = store.queued_concepts()
+            srs_plan = srs_store.build_quiz_plan(
+                external_weak_spots=progress.weak_spots_to_drill,
+                count=self.quiz_questions,
+                slot_index=slot_cursor,
+                exclude_concepts=avoid,
+            )
+            slot_cursor += 1
             quiz = await self.gemini.generate_quiz(
                 progress,
                 instructions,
@@ -375,6 +393,7 @@ class PrefetchManager:
                 mission_eval=mission_eval,
                 weather=wx,
                 avoid_concepts=avoid,
+                srs_plan=srs_plan,
             )
             store.append_quiz(quiz, count=self.quiz_questions, context_sig=ctx_sig, focus_version=focus_ver)
             quizzes_generated += 1
@@ -400,6 +419,13 @@ class PrefetchManager:
                 focus_version=focus_ver,
             )
             avoid = store.queued_concepts(exclude_slot_id=stale_item.slot_id)
+            srs_plan = srs_store.build_quiz_plan(
+                external_weak_spots=progress.weak_spots_to_drill,
+                count=stale_item.count,
+                slot_index=slot_cursor,
+                exclude_concepts=avoid,
+            )
+            slot_cursor += 1
             quiz = await self.gemini.generate_quiz(
                 progress,
                 instructions,
@@ -408,6 +434,7 @@ class PrefetchManager:
                 mission_eval=mission_eval,
                 weather=wx,
                 avoid_concepts=avoid,
+                srs_plan=srs_plan,
             )
             if store.replace_quiz_slot(
                 stale_item.slot_id,
