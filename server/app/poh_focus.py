@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 STUDY_FOCUS_DEFAULT = "poh_s1_s7_aero"
-ACTIVE_FOCUS_VERSION = "poh_s1_s7_aero_v2"
+ACTIVE_FOCUS_VERSION = "poh_s1_s7_aero_v3"
 
 _DISABLED_MODES = frozenset({"", "off", "none", "disabled", "false", "0"})
 

@@ -16,10 +16,12 @@ from app.poh_focus import (
     select_focus_track,
 )
 from app.rt_drills import RtDrillStage
+from app.srs_store import QuizSrsPlan, concepts_match, stem_similarity
 
 logger = logging.getLogger("cabri_bridge.gemini")
 
 MAX_QUIZ_EXPLANATION_CHARS = 480
+MAX_STEM_SIMILARITY = 0.65
 
 _COT_LEAK_RE = re.compile(
     r"(?i)(?:"
@@ -37,8 +39,15 @@ _COT_LEAK_RE = re.compile(
 )
 
 
-def validate_quiz_quality(quiz: QuizData) -> QuizData:
-    """Reject quizzes with chain-of-thought leakage or rambling explanations."""
+def validate_quiz_quality(
+    quiz: QuizData,
+    *,
+    check_duplicates: bool = False,
+    recent_stems: list[str] | tuple[str, ...] | None = None,
+) -> QuizData:
+    """Reject quizzes with CoT leakage, rambling explanations, intra-quiz repeats, or near-verbatim recent stems."""
+    seen_concepts: list[str] = []
+    seen_stems: list[str] = []
     for q in quiz.questions:
         if len(q.explanation) > MAX_QUIZ_EXPLANATION_CHARS:
             raise ValueError(
@@ -49,14 +58,43 @@ def validate_quiz_quality(quiz: QuizData) -> QuizData:
             m = _COT_LEAK_RE.search(text)
             if m:
                 raise ValueError(f"Quiz question {q.id} contains leaked reasoning/self-correction ({m.group(0)!r})")
+        if check_duplicates:
+            for prev_concept in seen_concepts:
+                if concepts_match(q.concept, prev_concept):
+                    raise ValueError(
+                        f"Quiz question {q.id} duplicates concept {q.concept!r} within the same quiz"
+                    )
+            for prev_stem in seen_stems:
+                if stem_similarity(q.stem, prev_stem) >= MAX_STEM_SIMILARITY:
+                    raise ValueError(
+                        f"Quiz question {q.id} repeats wording of another question in the same quiz"
+                    )
+            seen_concepts.append(q.concept)
+            seen_stems.append(q.stem)
+        if recent_stems:
+            for old_stem in recent_stems:
+                sim = stem_similarity(q.stem, old_stem)
+                if sim >= MAX_STEM_SIMILARITY:
+                    raise ValueError(
+                        f"Quiz question {q.id} stem too similar ({sim:.2f}) to a recently asked question"
+                    )
     return quiz
 
 
-def extract_quiz_json(text: str) -> QuizData:
+def extract_quiz_json(
+    text: str,
+    *,
+    check_duplicates: bool = False,
+    recent_stems: list[str] | tuple[str, ...] | None = None,
+) -> QuizData:
     match = re.search(r"<quiz_json>(.*?)</quiz_json>", text, flags=re.DOTALL)
     raw = match.group(1) if match else text.strip()
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.DOTALL)
-    return validate_quiz_quality(QuizData.model_validate_json(raw))
+    return validate_quiz_quality(
+        QuizData.model_validate_json(raw),
+        check_duplicates=check_duplicates,
+        recent_stems=recent_stems,
+    )
 
 
 def paginate_markdown(markdown: str, max_chars: int = 760) -> list[str]:
@@ -448,34 +486,87 @@ class GeminiCoachService:
         mission_eval: MissionEvaluation | None = None,
         weather: EhleWeather | None = None,
         avoid_concepts: list[str] | None = None,
+        srs_plan: QuizSrsPlan | None = None,
     ) -> QuizData:
         if not self.api_key and self.allow_mock:
             return _mock_quiz(progress.next_day, count)
 
-        sys_prompt = self._build_system_prompt(
-            instructions, progress, latest_flight=latest_flight, mission_eval=mission_eval, weather=weather
-        )
-        diversity_note = ""
-        if avoid_concepts:
-            sample = "; ".join(avoid_concepts[:24])
-            diversity_note = (
-                f" Avoid repeating these already-queued concepts unless reinforcing a weak spot: {sample}."
+        # When SRS plan is active, filter weak_spots_to_drill in system JSON to ONLY the <=2 due targets
+        # for this quiz so Gemini never fixates on cooling-down or graduated weak spots.
+        prompt_progress = progress
+        if srs_plan is not None:
+            prompt_progress = progress.model_copy(
+                update={"weak_spots_to_drill": [t.label for t in srs_plan.due_targets]}
             )
+
+        sys_prompt = self._build_system_prompt(
+            instructions, prompt_progress, latest_flight=latest_flight, mission_eval=mission_eval, weather=weather
+        )
+
+        # Build merged DO-NOT-REPEAT list (queued slots + cooling/graduated/recent SRS concepts)
+        merged_avoid: list[str] = []
+        for item in [*(avoid_concepts or []), *(srs_plan.suppressed_concepts if srs_plan else ())]:
+            norm = item.strip()
+            if norm and not any(concepts_match(norm, existing) for existing in merged_avoid):
+                merged_avoid.append(norm)
+
+        diversity_note = ""
+        if merged_avoid:
+            sample = "; ".join(merged_avoid[:32])
+            diversity_note = (
+                f" DO NOT ask about these already-queued, recently-tested, or cooling-down concepts: {sample}."
+            )
+
+        srs_note = ""
+        if srs_plan is not None:
+            if srs_plan.due_targets:
+                target_lines: list[str] = []
+                for idx, tgt in enumerate(srs_plan.due_targets, start=1):
+                    stage_lbl = (
+                        "active weak spot"
+                        if tgt.status == "active_weak"
+                        else ("1st-pass recheck" if tgt.status == "cooling_down" else "1-2 week SRS check-in")
+                    )
+                    if tgt.previous_stems:
+                        prior = tgt.previous_stems[-1][:180]
+                        target_lines.append(
+                            f"({idx}) {tgt.label} [{stage_lbl}] — PRIOR STEM (DO NOT reuse this wording or option "
+                            f"layout; test from a DIFFERENT angle/scenario): '{prior}'"
+                        )
+                    else:
+                        target_lines.append(f"({idx}) {tgt.label} [{stage_lbl}]")
+                srs_note = (
+                    f" SPACED-REPETITION BUDGET: Include ONLY these {len(srs_plan.due_targets)} review topic(s) "
+                    f"in this quiz (do NOT add extra weak-spot repeats): " + " | ".join(target_lines) + "."
+                )
+            else:
+                srs_note = f" SPACED-REPETITION BUDGET: No weak spots are due right now — make all {count} questions fresh topics."
+
         focus_note = build_quiz_focus_directive(progress.next_day, count, self.study_focus_mode)
         quality_rules = (
-            " Verify all Cabri G2 clockwise-rotor physics silently BEFORE writing <quiz_json>. "
+            " QUESTION VARIETY & ANTI-SHORTCUT RULES: Mix 4 question styles across the quiz: "
+            "(1) cockpit scenario/decision, (2) cause->effect ('what happens if...'), "
+            "(3) spot-the-error/inverse ('which statement is FALSE/NOT...'), and "
+            "(4) single-target spec recall with plausible adjacent real Cabri G2 numbers. "
+            "Prefer testing ONE clear concept per question. Whenever a question asks TWO facts (X and Y), "
+            "the 4 options MUST form a 2x2 paired-distractor matrix (Right X + Right Y, Right X + Wrong Y, "
+            "Wrong X + Right Y, Wrong X + Wrong Y/swapped) so spotting X alone NEVER gives away the answer! "
+            "Never test the same concept twice in one quiz. "
+            "Verify all Cabri G2 clockwise-rotor physics silently BEFORE writing <quiz_json>. "
             "Every explanation MUST be 1-3 concise, confident sentences (<=260 chars) that directly justify "
             "the correct option; NEVER include self-corrections, 'Wait...', or 'Let's check...' inside JSON."
         )
-        prompt = f"quiz me: {count} questions.{focus_note}{quality_rules}{diversity_note}"
+        prompt = f"quiz me: {count} questions.{focus_note}{srs_note}{quality_rules}{diversity_note}"
         gen_cfg: dict | None = None
         if self.model.lower().startswith(("gemini-3", "gemini-4")):
             gen_cfg = {"thinkingConfig": {"thinkingLevel": "HIGH"}}
+        recent_stems = srs_plan.recent_stems if srs_plan is not None else None
         last_err: Exception | None = None
         for attempt in range(2):
             if attempt == 1:
+                retry_reason = f" Previous attempt failed validation ({last_err}); fix that completely." if last_err else ""
                 prompt = (
-                    f"quiz me: {count} questions.{focus_note}{quality_rules}{diversity_note} "
+                    f"quiz me: {count} questions.{focus_note}{srs_note}{quality_rules}{diversity_note}{retry_reason} "
                     "Return ONLY valid JSON wrapped in <quiz_json>...</quiz_json> with keys topic and "
                     "questions[{id,stem,options:{A,B,C,D},correct,explanation,concept}]."
                 )
@@ -486,7 +577,11 @@ class GeminiCoachService:
                 timeout=90.0,
             )
             try:
-                return extract_quiz_json(self._extract_text(data))
+                return extract_quiz_json(
+                    self._extract_text(data),
+                    check_duplicates=True,
+                    recent_stems=recent_stems,
+                )
             except Exception as err:
                 last_err = err
         raise ValueError(f"Gemini returned invalid quiz JSON after retry: {last_err}")

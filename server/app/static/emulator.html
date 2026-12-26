@@ -742,7 +742,7 @@ async function handleSoftkey(idx) {
         if (saved) { state.chosen = saved; await fetchScreen("quiz_e"); }
         else { state.chosen = ""; state.cursor = 0; await fetchScreen("quiz_q"); }
       } else {
-        const payload = { topic: state.quizMeta.topic, score: `${state.quizCorrectCount}/${total}`, missed_concepts: state.quizMissed };
+        const payload = { quiz_id: state.quizId, topic: state.quizMeta.topic, score: `${state.quizCorrectCount}/${total}`, missed_concepts: state.quizMissed };
         if (state.offline) { state.pendingSync.push(payload); log(`Queued offline quiz score: ${payload.score}`); }
         else { await fetch(apiUrl("/api/v1/quiz/submit"), { method:"POST", headers:{...authHeaders(),"Content-Type":"application/json"}, body: JSON.stringify(payload) }); log(`Submitted quiz score: ${payload.score}`); }
         playChime("complete");

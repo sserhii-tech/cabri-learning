@@ -50,6 +50,7 @@ from app.profiles import ProfileStore
 from app.renderer import EinkRenderer
 from app.rt_drills import get_rt_drill, list_rt_drills
 from app.rt_progress import RtProgressStore, parse_rt_grade_result
+from app.srs_store import SrsStore, concepts_match
 from app.upstream_sync import UpstreamSyncService
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -117,6 +118,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     state: dict = {
         "lessons": {},          # profile_id -> LessonData
         "quizzes": {},          # quiz_id -> QuizData
+        "profile_quizzes": {},  # profile_id -> list[(quiz_id, QuizData)] (last 5 served)
         "ptt_replies": {},      # reply_id -> {title, pages, audio_id, mode, drill_complete}
         "rt_turns": {},         # (profile_id, drill_id) -> list[(student_txt, atc_txt)]
         "audio_clips": {},      # audio_id -> bytes (16kHz 16-bit mono PCM)
@@ -188,6 +190,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def _rt_progress_for(prof: ProfileConfig) -> RtProgressStore:
         return RtProgressStore(profile_store.profile_dir(prof.id))
+
+    def _srs_for(prof: ProfileConfig) -> SrsStore:
+        return SrsStore(profile_store.profile_dir(prof.id))
 
     def _resolve_mission_rwy(
         wx,
@@ -292,6 +297,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "study_focus": resolve_focus_version(cfg.study_focus_mode),
                 **prefetch_mgr.store_for(prof.id).status_summary(),
             },
+            "srs": _srs_for(prof).summary(external_weak_spots=progress.weak_spots_to_drill),
         }
 
     @app.post("/api/v1/prefetch/warm", dependencies=[Depends(require_token)])
@@ -359,8 +365,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         pid = profile_id.strip().lower()
         state["lessons"].pop(pid, None)
+        state["profile_quizzes"].pop(pid, None)
         state["github_services"].pop(pid, None)
         prefetch_mgr.store_for(pid).clear()
+        SrsStore(profile_store.profile_dir(pid)).clear()
         return {"ok": True, "profile_id": pid, "next_day": fresh.next_day}
 
     @app.post("/api/v1/lesson/prepare", dependencies=[Depends(require_token)])
@@ -430,6 +438,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             wx = await weather_svc.get_weather()
             latest_flight = _msfs_for(prof).get_latest()
             mission_eval = _missions_for(prof).get_evaluation(latest_flight.session_id) if latest_flight else None
+            srs_plan = _srs_for(prof).build_quiz_plan(
+                external_weak_spots=progress.weak_spots_to_drill,
+                count=req.count,
+                slot_index=0,
+            )
             quiz = await gemini.generate_quiz(
                 progress,
                 instructions,
@@ -437,10 +450,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 latest_flight=latest_flight,
                 mission_eval=mission_eval,
                 weather=wx,
+                srs_plan=srs_plan,
             )
             prefetch_mgr.schedule_profile_refresh(prof.id, reason="quiz_miss")
         quiz_id = uuid.uuid4().hex[:10]
         state["quizzes"][quiz_id] = quiz
+        recent_for_prof = state["profile_quizzes"].setdefault(prof.id, [])
+        recent_for_prof.append((quiz_id, quiz))
+        if len(recent_for_prof) > 5:
+            del recent_for_prof[:-5]
         return {
             "quiz_id": quiz_id,
             "topic": quiz.topic,
@@ -467,6 +485,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/quiz/submit", dependencies=[Depends(require_token)])
     async def quiz_submit(req: QuizSubmitRequest, prof: ProfileConfig = Depends(resolve_profile)):
         progress, _ = await _get_context(prof)
+
+        # Match the served QuizData (by quiz_id or latest profile quiz matching topic) so we can
+        # infer correct_concepts + stems even when older ESP32 firmware only sends missed_concepts.
+        matched_quiz: QuizData | None = None
+        if req.quiz_id and req.quiz_id in state["quizzes"]:
+            matched_quiz = state["quizzes"][req.quiz_id]
+        else:
+            for _qid, qdata in reversed(state["profile_quizzes"].get(prof.id, [])):
+                if qdata.topic.strip().lower() == req.topic.strip().lower():
+                    matched_quiz = qdata
+                    break
+
+        missed_items: list[tuple[str, str]] = []
+        correct_items: list[tuple[str, str]] = []
+        if matched_quiz is not None:
+            matched_missed_flags = [False] * len(req.missed_concepts)
+            for q in matched_quiz.questions:
+                was_missed = False
+                for idx, mc in enumerate(req.missed_concepts):
+                    if concepts_match(q.concept, mc):
+                        was_missed = True
+                        matched_missed_flags[idx] = True
+                if was_missed:
+                    missed_items.append((q.concept, q.stem))
+                else:
+                    correct_items.append((q.concept, q.stem))
+            for idx, mc in enumerate(req.missed_concepts):
+                if not matched_missed_flags[idx] and mc.strip():
+                    missed_items.append((mc.strip(), ""))
+        else:
+            missed_items = [(mc.strip(), "") for mc in req.missed_concepts if mc.strip()]
+            correct_items = [(cc.strip(), "") for cc in req.correct_concepts if cc.strip()]
+
+        srs_store = _srs_for(prof)
+        srs_store.record_quiz_outcome(
+            missed=missed_items,
+            correct=correct_items,
+            external_weak_spots=progress.weak_spots_to_drill,
+        )
+
         updated = progress.model_copy(
             update={
                 "quiz_history": [*progress.quiz_history, QuizHistoryItem(topic=req.topic, score=req.score)],
@@ -479,7 +537,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if req.missed_concepts:
             pstore.mark_lessons_stale(merged.next_day + 1)
         prefetch_mgr.schedule_profile_refresh(prof.id, reason="quiz_submit")
-        return {"ok": True, "synced_github": synced, "weak_spots_count": len(merged.weak_spots_to_drill)}
+        return {
+            "ok": True,
+            "synced_github": synced,
+            "weak_spots_count": len(merged.weak_spots_to_drill),
+            "srs": srs_store.summary(external_weak_spots=merged.weak_spots_to_drill),
+        }
 
     @app.get("/api/v1/missions", dependencies=[Depends(require_token)])
     async def list_missions(prof: ProfileConfig = Depends(resolve_profile)):
